@@ -17,7 +17,8 @@ import type {
  * one-off UI clicks: find-or-create an org, find-or-create
  * a repo and converge its settings, find-or-create a pull-mirror of a GitHub
  * repo, audit every mirror's sync health in one call, and open / inspect /
- * merge a pull request.
+ * merge a pull request. `package_list` records every package version and the
+ * size of its files, so what fills the package store is a data query.
  *
  * SCOPE GUARANTEE: mutations are find-or-create (`*_ensure`) or reversible
  * (`repo_archive` / `repo_unarchive`), with ONE exception: `pr_merge` writes
@@ -35,8 +36,9 @@ import type {
  *
  * Auth: a Forgejo access token (Settings → Applications), sent per request as
  * `Authorization: token <t>`. Scopes for the full surface:
- * `write:repository, write:organization, read:admin, read:misc, read:user`
- * (`read:admin` is only exercised by `user_list`; `read:misc` by `health`).
+ * `write:repository, write:organization, read:admin, read:misc, read:user,
+ * read:package` (`read:admin` is only exercised by `user_list`; `read:misc` by
+ * `health`; `read:package` by `package_list`).
  * The token's user must be a site admin for `user_list` and for the listing
  * methods to see private repos across all owners. Token CRUD
  * (`/users/{u}/tokens`) needs basic auth, so this model never creates or
@@ -285,6 +287,33 @@ const WebhookInfo = z.object({
   ),
   created: z.string().optional(),
   updated: z.string().optional(),
+  action: Action,
+  timestamp: z.string(),
+});
+
+const PackageInfo = z.object({
+  owner: z.string().describe("Owning user or org login."),
+  type: z.string().describe("Package type, e.g. container, npm, generic."),
+  name: z.string(),
+  version: z.string().describe(
+    "The version, or for a container the tag. An untagged container " +
+      "manifest appears under its digest (`sha256:…`).",
+  ),
+  tagged: z.boolean().describe(
+    "False for an untagged container manifest, whose version is a digest.",
+  ),
+  repository: z.string().nullable().describe(
+    "Full name of the linked repository, or null when the package is not " +
+      "linked to one.",
+  ),
+  creator: z.string(),
+  createdAt: z.string(),
+  sizeBytes: z.number().describe(
+    "Sum of the version's file sizes. Container tags that share layers each " +
+      "count them, so summing across versions overstates disk use.",
+  ),
+  fileCount: z.number().int(),
+  htmlUrl: z.string(),
   action: Action,
   timestamp: z.string(),
 });
@@ -1216,6 +1245,16 @@ const WebhookRetargetArgs = z.object({
   ),
 });
 
+const PackageListArgs = z.object({
+  owner: z.string().describe("User or org login whose packages to list."),
+  type: z.string().optional().describe(
+    "Only this package type, e.g. container. Omit for every type.",
+  ),
+  q: z.string().optional().describe(
+    "Only packages whose name contains this text (Forgejo's `q` filter).",
+  ),
+});
+
 const MirrorStatusArgs = z.object({
   staleFactor: z.coerce.number().default(2).describe(
     "A mirror is stale when its last sync is older than staleFactor × its " +
@@ -1448,7 +1487,7 @@ const PrMergeArgs = z.object({
  */
 export const model = {
   type: "@thomas/forgejo",
-  version: "2026.10.11.1",
+  version: "2026.11.23.1",
   globalArguments: GlobalArgs,
   upgrades: [
     {
@@ -1468,6 +1507,15 @@ export const model = {
         const { httpTimeoutMs: _dropped, ...rest } = old;
         return rest;
       },
+    },
+    {
+      toVersion: "2026.11.23.1",
+      description:
+        "Adds package_list and the package resource. No change to global " +
+        "arguments or stored data.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
     },
   ],
   checks: {
@@ -1575,6 +1623,14 @@ export const model = {
       schema: WebhookInfo,
       lifetime: "infinite",
       garbageCollection: 50,
+    },
+    "package": {
+      description:
+        "One package version (a container tag, an npm version, …) and the " +
+        "size of its files.",
+      schema: PackageInfo,
+      lifetime: "infinite",
+      garbageCollection: 5,
     },
   },
   methods: {
@@ -1804,6 +1860,105 @@ export const model = {
           repos: repos.length,
           hooks: handles.length,
           skippedRepos: skipped,
+        });
+        return { dataHandles: handles };
+      },
+    },
+    package_list: {
+      description:
+        "List one owner's package versions with the size of each (factory). " +
+        "Needs read:package. Read-only. One extra request per version, to " +
+        "read its files.",
+      arguments: PackageListArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const a = PackageListArgs.parse(rawArgs);
+        const g = context.globalArgs;
+        const query = new URLSearchParams();
+        if (a.type) query.set("type", a.type);
+        if (a.q) query.set("q", a.q);
+        const qs = query.size > 0 ? `?${query}` : "";
+        const listPath = `/api/v1/packages/${enc(a.owner)}${qs}`;
+
+        // Forgejo answers 403 both for a token without read:package and for
+        // an owner whose packages the token's user may not see. Keep the
+        // server's message, which says which of the two it was.
+        const first = await callTolerant(g, {
+          method: "GET",
+          path: `${listPath}${qs ? "&" : "?"}limit=1`,
+        }, [403]);
+        if (first.status === 403) {
+          throw new Error(
+            `Forgejo refused GET ${listPath} (HTTP 403: ${errMsg(first)}). ` +
+              `The token needs the read:package scope, and its user must be ` +
+              `able to see ${a.owner}'s packages.`,
+          );
+        }
+        const versions = await pageAll(g, listPath);
+
+        logInfo(context, "Reading package files", {
+          owner: a.owner,
+          versions: versions.length,
+        });
+        const handles: DataHandle[] = [];
+        let totalBytes = 0;
+        for (const p of versions) {
+          const type = String(p.type ?? "");
+          const name = String(p.name ?? "");
+          const version = String(p.version ?? "");
+          // This endpoint is not paginated: one call returns every file.
+          // A 404 means the version was deleted after the listing (a cleanup
+          // rule can run at any time), so skip it rather than fail the run.
+          const filesResult = await callTolerant(g, {
+            method: "GET",
+            path: `/api/v1/packages/${enc(a.owner)}/${enc(type)}/` +
+              `${enc(name)}/${enc(version)}/files`,
+          }, [404]);
+          if (filesResult.status === 404) {
+            logWarning(context, "Skipping version deleted during the run", {
+              type,
+              name,
+              version,
+            });
+            continue;
+          }
+          const files = listItems(filesResult.body);
+          const sizeBytes = files.reduce(
+            (sum, f) => sum + Number(f.Size ?? 0),
+            0,
+          );
+          totalBytes += sizeBytes;
+          const repo = p.repository as Json | null | undefined;
+          const info: z.infer<typeof PackageInfo> = {
+            owner: a.owner,
+            type,
+            name,
+            version,
+            tagged: !version.startsWith("sha256:"),
+            repository: repo ? String(repo.full_name ?? "") : null,
+            creator: String(((p.creator ?? {}) as Json).login ?? ""),
+            createdAt: String(p.created_at ?? ""),
+            sizeBytes,
+            fileCount: files.length,
+            htmlUrl: String(p.html_url ?? ""),
+            action: "observed",
+            timestamp: nowIso(),
+          };
+          handles.push(
+            await context.writeResource(
+              "package",
+              dataName("package", a.owner, type, name, version),
+              info,
+            ),
+          );
+        }
+        logInfo(context, "Package listing done", {
+          versions: handles.length,
+          totalBytes,
+          note: "Tags sharing layers each count them, so totalBytes " +
+            "overstates disk use.",
         });
         return { dataHandles: handles };
       },

@@ -3275,3 +3275,153 @@ Deno.test("a server that stalls mid-body fails at httpTimeoutMs instead of hangi
     await server.shutdown();
   }
 });
+
+// ─────────────────────────── package_list ───────────────────────────
+
+function packageObj(over: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: 1,
+    owner: { login: "alice" },
+    name: "web",
+    type: "container",
+    version: "buildcache",
+    creator: { login: "alice" },
+    repository: { full_name: "alice/web" },
+    created_at: "2026-11-22T10:00:00Z",
+    html_url: "https://git.test.example.com/alice/-/packages/container/web",
+    ...over,
+  };
+}
+
+Deno.test("package_list sums each version's file sizes and records one row per version", async () => {
+  const { caller, calls } = makeFakeApi((c) => {
+    if (c.path.startsWith("/api/v1/packages/alice?")) {
+      return [
+        packageObj({ version: "buildcache" }),
+        packageObj({ version: "main-abc1234", repository: null }),
+      ];
+    }
+    if (c.path === "/api/v1/packages/alice/container/web/buildcache/files") {
+      return [{ Size: 100 }, { Size: 250 }];
+    }
+    if (c.path === "/api/v1/packages/alice/container/web/main-abc1234/files") {
+      return [{ Size: 7 }];
+    }
+    return undefined;
+  });
+  __setCaller(caller);
+  try {
+    const { context, written } = makeContext();
+    await method("package_list").execute({ owner: "alice" }, context);
+    assertEquals(written.length, 2);
+    assertEquals(written[0].name, "package:alice:container:web:buildcache");
+    assertEquals(written[0].data.sizeBytes, 350);
+    assertEquals(written[0].data.fileCount, 2);
+    assertEquals(written[0].data.repository, "alice/web");
+    assertEquals(written[1].data.sizeBytes, 7);
+    assertEquals(written[1].data.repository, null);
+    assert(
+      calls.some((c) => /[?&]page=2/.test(c.path)),
+      "reads the listing until an empty page",
+    );
+    assert(
+      calls.every((c) => c.method === "GET"),
+      "package_list issues only GET requests",
+    );
+  } finally {
+    __setCaller(null);
+  }
+});
+
+Deno.test("package_list passes type and q, and encodes names in the files path", async () => {
+  const { caller, calls } = makeFakeApi((c) => {
+    if (c.path.startsWith("/api/v1/packages/alice?")) {
+      return [packageObj({ name: "team/web", version: "1.0.0" })];
+    }
+    if (c.path.endsWith("/files")) return [];
+    return undefined;
+  });
+  __setCaller(caller);
+  try {
+    const { context } = makeContext();
+    await method("package_list").execute(
+      { owner: "alice", type: "container", q: "web" },
+      context,
+    );
+    assert(
+      calls[0].path.startsWith("/api/v1/packages/alice?type=container&q=web&"),
+      `listing query: ${calls[0].path}`,
+    );
+    assert(
+      calls.some((c) =>
+        c.path === "/api/v1/packages/alice/container/team%2Fweb/1.0.0/files"
+      ),
+      "a name with / is encoded",
+    );
+  } finally {
+    __setCaller(null);
+  }
+});
+
+Deno.test("package_list marks an untagged container manifest", async () => {
+  const digest = "sha256:" + "a".repeat(64);
+  const { caller } = makeFakeApi((c) => {
+    if (c.path.startsWith("/api/v1/packages/alice?")) {
+      return [packageObj({ version: digest })];
+    }
+    if (c.path.endsWith("/files")) return [{ Size: 1 }];
+    return undefined;
+  });
+  __setCaller(caller);
+  try {
+    const { context, written } = makeContext();
+    await method("package_list").execute({ owner: "alice" }, context);
+    assertEquals(written[0].data.tagged, false);
+    assertEquals(written[0].data.version, digest);
+  } finally {
+    __setCaller(null);
+  }
+});
+
+Deno.test("package_list names the read:package scope on a 403", async () => {
+  const { caller } = makeFakeApi(() => ({
+    status: 403,
+    body: { message: "token does not have at least one of required scope(s)" },
+  }));
+  __setCaller(caller);
+  try {
+    const { context, written } = makeContext();
+    await rejects(
+      () => method("package_list").execute({ owner: "alice" }, context),
+      /read:package/,
+    );
+    assertEquals(written.length, 0);
+  } finally {
+    __setCaller(null);
+  }
+});
+
+Deno.test("package_list skips a version deleted between the listing and its files read", async () => {
+  const { caller } = makeFakeApi((c) => {
+    if (c.path.startsWith("/api/v1/packages/alice?")) {
+      return [
+        packageObj({ version: "gone" }),
+        packageObj({ version: "kept" }),
+      ];
+    }
+    if (c.path.endsWith("/kept/files")) return [{ Size: 5 }];
+    return undefined; // 404 for "gone"
+  });
+  __setCaller(caller);
+  try {
+    const { context, written, logs } = makeContext();
+    await method("package_list").execute({ owner: "alice" }, context);
+    assertEquals(written.map((w) => w.data.version), ["kept"]);
+    assert(
+      logs.some((l) => l.level === "warn" && l.props.version === "gone"),
+      "warns about the skipped version",
+    );
+  } finally {
+    __setCaller(null);
+  }
+});

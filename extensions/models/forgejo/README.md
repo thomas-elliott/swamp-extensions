@@ -64,10 +64,11 @@ The model authenticates with a **Forgejo access token** (your avatar →
 by every method:
 
 ```
-write:repository, write:organization, read:admin, read:misc, read:user
+write:repository, write:organization, read:admin, read:misc, read:user, read:package
 ```
 
-`read:admin` is only used by `user_list`; `read:misc` only by `health`. The
+`read:admin` is only used by `user_list`; `read:misc` only by `health`;
+`read:package` only by `package_list`. The
 token's user must be a **site admin** for `user_list` and for the listing
 methods to see private repos across all owners.
 
@@ -101,7 +102,8 @@ Optional global arg: `httpTimeoutMs` (default 30000).
 repos or one owner's), `user_list` (admin view; never any credential),
 `mirror_status` (every mirror's last sync, interval, and a `stale` flag),
 `branch_protection_list` (what each branch enforces), `webhook_audit` (where
-every hook posts, and whether it matches the URL you expected).
+every hook posts, and whether it matches the URL you expected), `package_list`
+(one owner's package versions and the size of each).
 
 ```bash
 # Mirror fleet audit — is anything failing to sync?
@@ -109,7 +111,18 @@ swamp model method run forgejo mirror_status --input '{}'
 
 # A mirror is "stale" when its last sync is older than staleFactor × interval.
 swamp model method run forgejo mirror_status --input staleFactor=3
+
+# What fills the package store? One record per version, with sizeBytes.
+swamp model method run forgejo package_list \
+  --input owner=alice --input type=container
 ```
+
+`package_list` makes one request per version to read its files. Container tags
+that share layers each count those layers in `sizeBytes`, so a sum across
+versions is higher than the disk space they use. Forgejo's API has no endpoints
+for package cleanup rules, so this model can't read or set them.
+A version deleted since the last run keeps its last record, so compare
+`timestamp` with the latest run's when you need only what exists now.
 
 **Idempotent provisioning:**
 
