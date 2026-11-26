@@ -1,11 +1,11 @@
 # @thomas/stalwart
 
 **Non-destructive** administration of a [Stalwart](https://stalw.art) mail
-server (0.16 and v1) for swamp, over its
-**JMAP-over-HTTP management API**. Use it to create mailboxes and aliases,
-configure groups/lists/roles, check server health and DMARC/TLS reports, change
-server settings (including the spam classifier's) and run maintenance actions
-(reload settings, install/reload certificates, re-download the web UI) without using the web UI.
+server (0.16 and v1) for swamp, over its **JMAP-over-HTTP management API**. Use
+it to create mailboxes and aliases, configure groups/lists/roles, check server
+health and DMARC/TLS reports, change server settings (including the spam
+classifier's) and run maintenance actions (reload settings, install/reload
+certificates, re-download the web UI) without using the web UI.
 
 ## Scope
 
@@ -17,7 +17,8 @@ This extension holds a mail-admin credential, so what it can do is limited:
   methods instead.
 - **Not every change can be undone from here.** `certificate_install` replaces
   the stored certificate and key without keeping a copy. `settings_set`
-  overwrites the values it is given. `role_ensure` removes permissions that are
+  overwrites the values it is given. `sieve_script_ensure` replaces a script's
+  text without keeping the old one. `role_ensure` removes permissions that are
   not in its list. `role_assign` replaces all of an account's roles with one.
   Re-enabling an account with `account_set_state` drops any permission list of
   its own.
@@ -60,6 +61,7 @@ swamp model create @thomas/stalwart stalwart \
 - `domain_list`, `account_list`, `alias_list`, `role_list`, `group_list`,
   `mailing_list_list`: one resource per object. Group membership is stored on
   each member's account, not on the group.
+- `sieve_script_list`: the global Sieve scripts, with their text.
 - `queue_list`: queued outbound messages, with sender, recipients, next retry
   and size.
 - `report_query`: DMARC/TLS aggregate reports that other servers sent you, with
@@ -82,9 +84,20 @@ swamp model create @thomas/stalwart stalwart \
   membership (`memberOf`) and description. An optional password is set once, on
   create; for an existing account it is ignored and a warning is logged (use
   `account_set_password`). When the alias list is rewritten, an alias the
-  account already has keeps its description and its enabled flag; a new alias
-  is enabled.
+  account already has keeps its description and its enabled flag; a new alias is
+  enabled.
 - `group_ensure`, `mailing_list_ensure`: by address.
+- `sieve_script_ensure`: a global Sieve script, by name. It sets the script
+  text, description and `isActive` (default `true`; Stalwart makes a new script
+  inactive otherwise), then reloads settings, even when nothing changed. A user
+  runs it from their own active script with `include :global "<name>";`. A
+  global script is offered, not imposed: it runs only for users who include it.
+  The old text is not kept. There is no delete: to retire a script, set
+  `isActive: false`, after which a user's `include :global` of it fails unless
+  they wrote `include :global :optional`. Success means Stalwart stored the
+  script and the reload ran; it does not prove the script compiled, so read any
+  reload warning the run logs. Needs `sysSieveUserScriptGet`, `Query`, `Create`
+  and `Update` (in the `swamp-admin` preset) and `actionReloadSettings`.
 - `role_ensure`: by name, from a `preset` (`swamp-admin` | `automated-mailbox`)
   or an explicit permission list. The names `admin` and `user` are refused,
   because `role_assign` and `account_ensure` read them as the built-in roles.
@@ -109,8 +122,8 @@ password, replacing any it had. It changes only the secret of the account's
 Password credential, or adds one when there is none, so app passwords, API keys
 and the password's OTP and IP settings are kept. It writes on every run, because
 Stalwart cannot be asked whether the password already matches, and the old
-password cannot be recovered. A group is refused, and so is an account with
-more than one password or whose credentials Stalwart does not return. Pass the
+password cannot be recovered. A group is refused, and so is an account with more
+than one password or whose credentials Stalwart does not return. Pass the
 password as a vault reference; the record (`state-result:password:<address>`)
 never holds it.
 
@@ -120,7 +133,8 @@ by accounts on different domains is refused.
 
 **Reversible state changes:** `domain_set_state`, `account_set_state`.
 
-**Maintenance:** `reload`, `reload_certificates`, `update_apps` (download the admin and account web UI again, bypassing the cached copy).
+**Maintenance:** `reload`, `reload_certificates`, `update_apps` (download the
+admin and account web UI again, bypassing the cached copy).
 
 ```bash
 # Check the server is healthy and see what the API key can do.
@@ -136,22 +150,23 @@ Every record is named `<spec>:<key>`, or `<spec>` alone when there is one per
 model. Addresses and domains are lowercased, because Stalwart treats them as
 case-insensitive.
 
-| Spec           | Name                                                                                                                                                       |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `domain`       | `domain:example.com`                                                                                                                                       |
-| `account`      | `account:alice@example.com` (groups too, from `account_list`)                                                                                              |
-| `group`        | `group:staff@example.com`                                                                                                                                  |
-| `mailing-list` | `mailing-list:team@example.com`                                                                                                                            |
-| `alias`        | `alias:ops@example.com`                                                                                                                                    |
-| `role`         | `role:<role name>`                                                                                                                                         |
-| `queue-item`   | `queue-item:<id>`                                                                                                                                          |
-| `report`       | `report:dmarc:<id>`, `report:tls:<id>`                                                                                                                     |
-| `settings`     | `settings:<kind>`, e.g. `settings:http`                                                                                                                    |
-| `certificate`  | `certificate:<id>`                                                                                                                                         |
-| `probe`        | `probe:<type>`, e.g. `probe:x:Domain`                                                                                                                      |
+| Spec           | Name                                                                                                                                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `domain`       | `domain:example.com`                                                                                                                                                                                                      |
+| `account`      | `account:alice@example.com` (groups too, from `account_list`)                                                                                                                                                             |
+| `group`        | `group:staff@example.com`                                                                                                                                                                                                 |
+| `mailing-list` | `mailing-list:team@example.com`                                                                                                                                                                                           |
+| `sieve-script` | `sieve-script:<script name>`, or `sieve-script:<script name>:<id>` when scripts share a name                                                                                                                              |
+| `alias`        | `alias:ops@example.com`                                                                                                                                                                                                   |
+| `role`         | `role:<role name>`                                                                                                                                                                                                        |
+| `queue-item`   | `queue-item:<id>`                                                                                                                                                                                                         |
+| `report`       | `report:dmarc:<id>`, `report:tls:<id>`                                                                                                                                                                                    |
+| `settings`     | `settings:<kind>`, e.g. `settings:http`                                                                                                                                                                                   |
+| `certificate`  | `certificate:<id>`                                                                                                                                                                                                        |
+| `probe`        | `probe:<type>`, e.g. `probe:x:Domain`                                                                                                                                                                                     |
 | `state-result` | `state-result:domain:<domain>`, `state-result:account:<address>`, `state-result:password:<address>`, `state-result:role:<address>`, `state-result:reload`, `state-result:reload-certificates`, `state-result:update-apps` |
-| `health`       | `health`                                                                                                                                                   |
-| `session`      | `session`                                                                                                                                                  |
+| `health`       | `health`                                                                                                                                                                                                                  |
+| `session`      | `session`                                                                                                                                                                                                                 |
 
 A `/`, `\`, `%`, NUL or repeated `.` in a key is percent-encoded (`/` becomes
 `%2F`), since swamp does not allow some of them in a name.

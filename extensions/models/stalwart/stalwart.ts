@@ -21,7 +21,8 @@ import type {
  * method sends the JMAP `destroy` verb. Domains and accounts are disabled with
  * the `*_set_state` methods instead. Some changes cannot be undone from here:
  * `certificate_install` replaces the stored certificate and key, `settings_set`
- * overwrites values, `role_ensure` removes permissions it is not given, and
+ * overwrites values, `sieve_script_ensure` replaces a script's text without
+ * keeping the old one, `role_ensure` removes permissions it is not given, and
  * re-enabling an account drops its own permission list. Every secret it
  * accepts (an account password, a certificate private key) is sent to Stalwart
  * once and is never read back into a resource or logged.
@@ -147,6 +148,16 @@ const MailingListInfo = z.object({
   name: z.string(),
   description: z.string().optional(),
   recipients: z.array(z.string()).describe("Member recipient addresses"),
+  action: Action,
+  timestamp: z.string(),
+});
+
+const SieveScriptInfo = z.object({
+  id: z.string(),
+  name: z.string().describe("The name a user's script includes it by"),
+  description: z.string().optional(),
+  isActive: z.boolean().describe("Whether users can include it"),
+  contents: z.string().describe("The Sieve script text"),
   action: Action,
   timestamp: z.string(),
 });
@@ -278,6 +289,8 @@ export const JMAP_TYPES = {
   account: "x:Account",
   domain: "x:Domain",
   mailingList: "x:MailingList",
+  // A global script that users pull into their own with `include :global`.
+  sieveUserScript: "x:SieveUserScript",
   role: "x:Role",
   certificate: "x:Certificate",
   queuedMessage: "x:QueuedMessage",
@@ -1047,6 +1060,22 @@ const MailingListEnsureArgs = z.object({
   description: z.string().optional(),
 });
 
+const SieveScriptEnsureArgs = z.object({
+  name: z.string().min(1).describe(
+    'Script name; a user includes it with include :global "<name>";',
+  ),
+  contents: z.string().min(1).describe("The Sieve script text"),
+  description: z.string().optional(),
+  isActive: z.boolean().default(true).describe(
+    "Whether users can include it. Stalwart leaves a new script inactive " +
+      "unless this is set.",
+  ),
+  reload: z.boolean().default(true).describe(
+    "Run a settings reload afterwards, even when nothing changed, so the " +
+      "server compiles the script",
+  ),
+});
+
 const GroupEnsureArgs = z.object({
   address: z.string().describe("Full group address, e.g. staff@example.com"),
   description: z.string().optional(),
@@ -1092,6 +1121,10 @@ const ROLE_PRESETS: Record<string, { description: string; enabled: string[] }> =
         "sysMailingListQuery",
         "sysMailingListCreate",
         "sysMailingListUpdate",
+        "sysSieveUserScriptGet",
+        "sysSieveUserScriptQuery",
+        "sysSieveUserScriptCreate",
+        "sysSieveUserScriptUpdate",
         "sysRoleGet",
         "sysRoleQuery",
         "sysRoleCreate",
@@ -1274,7 +1307,7 @@ function globalsOf(context: Pick<Ctx, "globalArgs" | "logger">): GlobalArgsT {
  */
 export const model = {
   type: "@thomas/stalwart",
-  version: "2026.11.19.1",
+  version: "2026.11.26.1",
   globalArguments: GlobalArgs,
   upgrades: [
     {
@@ -1320,6 +1353,14 @@ export const model = {
       toVersion: "2026.11.19.1",
       description:
         "Adds account_set_password, which sets an existing account's password. Global arguments and stored data are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.11.26.1",
+      description:
+        "Adds sieve_script_list and sieve_script_ensure, which read and write the global Sieve scripts users include with include :global. They need sysSieveUserScriptGet, Query, Create and Update and actionReloadSettings; the swamp-admin preset now grants the four, so re-run role_ensure with it to add them. Global arguments and stored data are unchanged.",
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
@@ -1381,6 +1422,13 @@ export const model = {
     "mailing-list": {
       description: "A mailing-list principal and its members",
       schema: MailingListInfo,
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    "sieve-script": {
+      description:
+        "A global Sieve script that users include with `include :global`",
+      schema: SieveScriptInfo,
       lifetime: "infinite",
       garbageCollection: 20,
     },
@@ -1730,6 +1778,71 @@ export const model = {
           );
         }
         logInfo(context, "Mailing lists recorded: {count}", {
+          count: handles.length,
+        });
+        return { dataHandles: handles };
+      },
+    },
+    sieve_script_list: {
+      description:
+        "List global Sieve scripts, the ones users include with `include " +
+        ":global` (factory: one `sieve-script` each). Read-only.",
+      arguments: Empty,
+      execute: async (
+        _rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = globalsOf(context);
+        const accountId = await resolveAccountId(g);
+        logInfo(context, "Listing global Sieve scripts");
+        const rows = await listAll(g, JMAP_TYPES.sieveUserScript, accountId, [
+          "id",
+          "name",
+          "description",
+          "isActive",
+          "contents",
+        ]);
+        const nameCounts = new Map<string, number>();
+        for (const script of rows) {
+          const name = String(script.name ?? "");
+          nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+        }
+        for (const [name, count] of nameCounts) {
+          if (count > 1) {
+            logWarning(
+              context,
+              "{count} global Sieve scripts are named {name}",
+              {
+                count,
+                name,
+              },
+            );
+          }
+        }
+        const ts = nowIso();
+        const handles: DataHandle[] = [];
+        for (const script of rows) {
+          const name = String(script.name ?? "");
+          // Stalwart only requires active scripts to have unique names, so a
+          // shared name gets the id added rather than overwrite another record.
+          const shared = nameCounts.get(name)! > 1;
+          handles.push(
+            await context.writeResource(
+              "sieve-script",
+              dataName("sieve-script", shared ? `${name}:${script.id}` : name),
+              {
+                id: String(script.id ?? ""),
+                name: String(script.name ?? ""),
+                description: asOptString(script.description),
+                isActive: script.isActive === true,
+                contents: String(script.contents ?? ""),
+                action: "observed",
+                timestamp: ts,
+              },
+            ),
+          );
+        }
+        logInfo(context, "Global Sieve scripts recorded: {count}", {
           count: handles.length,
         });
         return { dataHandles: handles };
@@ -2353,6 +2466,121 @@ export const model = {
         );
         logInfo(context, "Mailing list {address}: {action}", {
           address,
+          action,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    sieve_script_ensure: {
+      description:
+        "Create or converge a global Sieve script, one users include with " +
+        "`include :global` (idempotent by name). Converges contents, " +
+        "description and isActive, then reloads settings. Never deletes.",
+      arguments: SieveScriptEnsureArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const a = SieveScriptEnsureArgs.parse(rawArgs);
+        const g = globalsOf(context);
+        const accountId = await resolveAccountId(g);
+        logInfo(context, "Ensuring global Sieve script {name}", {
+          name: a.name,
+        });
+        const rows = await listAll(g, JMAP_TYPES.sieveUserScript, accountId, [
+          "id",
+          "name",
+          "description",
+          "isActive",
+          "contents",
+        ]);
+        const matches = rows.filter((x) => x.name === a.name);
+        if (matches.length > 1) {
+          throw new Error(
+            `${matches.length} global Sieve scripts are named ${a.name}; ` +
+              "refusing to pick one. Rename or remove the extra ones in " +
+              "Stalwart's web admin (Settings > Sieve > User Scripts).",
+          );
+        }
+        const [existing] = matches;
+        let id: string;
+        let action: "created" | "updated" | "unchanged";
+        if (!existing) {
+          const create: Json = {
+            name: a.name,
+            contents: a.contents,
+            isActive: a.isActive,
+          };
+          if (a.description) create.description = a.description;
+          const res = await jmapSet(g, JMAP_TYPES.sieveUserScript, {
+            accountId,
+            create: { "new": create },
+          });
+          const err = setItemError(res, "new");
+          if (err) {
+            throw new Error(`Could not create Sieve script ${a.name}: ${err}`);
+          }
+          id = createdId(res, "new", `Sieve script ${a.name}`);
+          action = "created";
+        } else {
+          id = String(existing.id);
+          const patch: Json = {};
+          if (a.contents !== existing.contents) patch.contents = a.contents;
+          if (a.isActive !== (existing.isActive === true)) {
+            patch.isActive = a.isActive;
+          }
+          if (
+            a.description !== undefined &&
+            a.description !== existing.description
+          ) patch.description = a.description;
+          if (Object.keys(patch).length === 0) {
+            action = "unchanged";
+          } else {
+            const res = await jmapSet(g, JMAP_TYPES.sieveUserScript, {
+              accountId,
+              update: { [id]: patch },
+            });
+            const err = setItemError(res, id);
+            if (err) {
+              throw new Error(
+                `Could not update Sieve script ${a.name}: ${err}`,
+              );
+            }
+            action = "updated";
+          }
+        }
+        // Reload even when nothing changed: an earlier run may have saved the
+        // script and then failed to reload, and a retry finds nothing to change.
+        if (a.reload) {
+          try {
+            for (
+              const warning of await runAction(g, accountId, "ReloadSettings")
+            ) {
+              logWarning(context, "Reload warning: {warning}", { warning });
+            }
+          } catch (e) {
+            throw new Error(
+              `Sieve script ${a.name} is saved but the reload failed, so it ` +
+                "may not be live yet; run the `reload` method. " +
+                (e as Error).message,
+            );
+          }
+        }
+        const handle = await context.writeResource(
+          "sieve-script",
+          dataName("sieve-script", a.name),
+          {
+            id,
+            name: a.name,
+            description: a.description ?? asOptString(existing?.description),
+            isActive: a.isActive,
+            contents: a.contents,
+            action,
+            timestamp: nowIso(),
+          },
+        );
+        logInfo(context, "Global Sieve script {name}: {action}", {
+          name: a.name,
           action,
         });
         return { dataHandles: [handle] };

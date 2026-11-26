@@ -2965,3 +2965,254 @@ Deno.test("certificate_install: a failed reload says the certificate is saved", 
     __setRest(null);
   }
 });
+
+Deno.test("sieve_script_ensure: create sends the text active, then reloads", async () => {
+  const { setCalls } = makeTypedJmap({ "x:SieveUserScript": [] });
+  try {
+    const { context, written } = makeContext();
+    await method("sieve_script_ensure").execute({
+      name: "file-lists",
+      contents: 'require "fileinto";',
+    }, context);
+    assertEquals(setCalls.map((c) => c.type), [
+      "x:SieveUserScript",
+      "x:Action",
+    ]);
+    assertEquals((setCalls[0].args.create as Json).new, {
+      name: "file-lists",
+      contents: 'require "fileinto";',
+      isActive: true,
+    });
+    assertEquals(
+      ((setCalls[1].args.create as Json).c0 as Json)["@type"],
+      "ReloadSettings",
+    );
+    assertEquals(written[0].name, "sieve-script:file-lists");
+    assertEquals(written[0].data.action, "created");
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_ensure: an unchanged script is not written, a changed one sends only the difference", async () => {
+  const table = {
+    "x:SieveUserScript": [{
+      id: "s1",
+      name: "file-lists",
+      contents: "keep;",
+      isActive: true,
+      description: "Lists",
+    }],
+  };
+  let r = makeTypedJmap(table);
+  try {
+    const { context, written } = makeContext();
+    await method("sieve_script_ensure").execute(
+      { name: "file-lists", contents: "keep;" },
+      context,
+    );
+    assertEquals(r.setCalls.map((c) => c.type), ["x:Action"]);
+    assertEquals(written[0].data.action, "unchanged");
+    assertEquals(written[0].data.description, "Lists");
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+  r = makeTypedJmap(table);
+  try {
+    const { context, written } = makeContext();
+    await method("sieve_script_ensure").execute(
+      { name: "file-lists", contents: "discard;", isActive: false },
+      context,
+    );
+    assertEquals((r.setCalls[0].args.update as Json).s1, {
+      contents: "discard;",
+      isActive: false,
+    });
+    assertEquals(written[0].data.action, "updated");
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_ensure: refuses two scripts with the same name", async () => {
+  const { setCalls } = makeTypedJmap({
+    "x:SieveUserScript": [
+      { id: "s1", name: "dup", contents: "keep;" },
+      { id: "s2", name: "dup", contents: "keep;" },
+    ],
+  });
+  try {
+    const { context } = makeContext();
+    let message = "";
+    try {
+      await method("sieve_script_ensure").execute(
+        { name: "dup", contents: "keep;" },
+        context,
+      );
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    assertEquals(message.includes("refusing to pick one"), true);
+    assertEquals(setCalls.length, 0);
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_ensure: a rejected script fails with the server's reason", async () => {
+  makeTypedJmap(
+    { "x:SieveUserScript": [] },
+    (type) =>
+      type === "x:SieveUserScript"
+        ? {
+          notCreated: {
+            new: { type: "invalidProperties", description: "bad script" },
+          },
+        }
+        : undefined,
+  );
+  try {
+    const { context } = makeContext();
+    let message = "";
+    try {
+      await method("sieve_script_ensure").execute(
+        { name: "broken", contents: "nonsense" },
+        context,
+      );
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    assertEquals(
+      message,
+      "Could not create Sieve script broken: invalidProperties: bad script",
+    );
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_list: one record per script, inactive when the flag is missing", async () => {
+  makeTypedJmap({
+    "x:SieveUserScript": [{ id: "s1", name: "file-lists", contents: "keep;" }],
+  });
+  try {
+    const { context, written } = makeContext();
+    await method("sieve_script_list").execute({}, context);
+    assertEquals(written.length, 1);
+    assertEquals(written[0].name, "sieve-script:file-lists");
+    assertEquals(written[0].data.isActive, false);
+    assertEquals(written[0].data.contents, "keep;");
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_list: scripts sharing a name get their id added, so neither is overwritten", async () => {
+  makeTypedJmap({
+    "x:SieveUserScript": [
+      { id: "s1", name: "dup", contents: "keep;" },
+      { id: "s2", name: "dup", contents: "discard;" },
+    ],
+  });
+  try {
+    const { context, written } = makeContext();
+    await method("sieve_script_list").execute({}, context);
+    assertEquals(written.map((w) => w.name), [
+      "sieve-script:dup:s1",
+      "sieve-script:dup:s2",
+    ]);
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_ensure: reload false sends no reload", async () => {
+  const { setCalls } = makeTypedJmap({ "x:SieveUserScript": [] });
+  try {
+    const { context } = makeContext();
+    await method("sieve_script_ensure").execute(
+      { name: "file-lists", contents: "keep;", reload: false },
+      context,
+    );
+    assertEquals(setCalls.map((c) => c.type), ["x:SieveUserScript"]);
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_ensure: a failed reload says the script is saved and how to recover", async () => {
+  makeTypedJmap(
+    { "x:SieveUserScript": [] },
+    (type) =>
+      type === "x:Action"
+        ? { notCreated: { c0: { type: "forbidden" } } }
+        : undefined,
+  );
+  try {
+    const { context, written } = makeContext();
+    let message = "";
+    try {
+      await method("sieve_script_ensure").execute(
+        { name: "file-lists", contents: "keep;" },
+        context,
+      );
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    assertEquals(
+      message.startsWith(
+        "Sieve script file-lists is saved but the reload failed",
+      ),
+      true,
+    );
+    assertEquals(message.includes("run the `reload` method"), true);
+    assertEquals(written.length, 0);
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
+
+Deno.test("sieve_script_ensure: a rejected update fails with the server's reason", async () => {
+  makeTypedJmap(
+    {
+      "x:SieveUserScript": [{
+        id: "s1",
+        name: "file-lists",
+        contents: "keep;",
+        isActive: true,
+      }],
+    },
+    (type) =>
+      type === "x:SieveUserScript"
+        ? { notUpdated: { s1: { type: "invalidProperties" } } }
+        : undefined,
+  );
+  try {
+    const { context } = makeContext();
+    let message = "";
+    try {
+      await method("sieve_script_ensure").execute(
+        { name: "file-lists", contents: "discard;" },
+        context,
+      );
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    assertEquals(
+      message,
+      "Could not update Sieve script file-lists: invalidProperties",
+    );
+  } finally {
+    __setJmap(null);
+    __setRest(null);
+  }
+});
