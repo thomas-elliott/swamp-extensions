@@ -134,6 +134,7 @@ cert also improves the host's security.
 | `app_install`          | Install an app from the catalog (`catalogApp`, `train`) with `values` as its settings, named as in the app's catalog schema, and wait for the job (`waitMs`, default 10 minutes). Always installs the catalog's latest version. Refuses an existing name. Values are not treated as secret. |
 | `app_upgrade`          | Upgrade catalog apps to the catalog's latest version, one at a time: `apps` by name, or `all: true` for every catalog app with an upgrade. An app with nothing to upgrade is recorded as `unchanged`. Refuses a missing app and a compose app. A failed upgrade does not stop the others; the run then fails, naming the apps that failed and those upgraded. `snapshotHostPaths: true` has TrueNAS snapshot the app's host-path datasets first. |
 | `app_set_state`        | Start (`running`) or stop (`stopped`) any app and wait for the job; records the state before and after. Already in that state: `unchanged`, nothing sent. |
+| `dataset_create`       | Create the absent datasets in `datasets`, in the order given (parents first), and with `uid`/`gid` set the owner of each mountpoint, not recursively. An existing dataset is left alone apart from its owner; one that already has that owner is `unchanged`. Stops at the first failure. Never deletes a dataset or changes its properties. |
 | `nfs_share_delete`     | Delete an NFS export rule (the dataset is untouched); records the removed config. A share already gone records `absent`.                                                                                                                                                                                                                                                                               |
 | `smb_share_delete`     | Delete an SMB share definition (the dataset is untouched); records the removed config. A share already gone records `absent`.                                                                                                                                                                                                                                                                          |
 
@@ -179,6 +180,10 @@ swamp model method run nas app_upgrade --input all=true --input snapshotHostPath
 # Stop an app, and start it again
 swamp model method run nas app_set_state --input app=sonarr --input state=stopped
 swamp model method run nas app_set_state --input app=sonarr --input state=running
+
+# Create a dataset and a child for an app's config, owned by 3001
+swamp model method run nas dataset_create \
+  --input '{"datasets":["Primary/apps/media","Primary/apps/media/sonarr"],"uid":3001,"gid":3001}'
 
 # Restrict an NFS export to specific hosts
 swamp model method run nas nfs_share_set_access \
@@ -307,8 +312,9 @@ include `0.0.0.0` or `::`. TrueNAS binds an empty list to both `0.0.0.0` and
 - **Newer images under the same catalog version are not pulled.**
   `app_upgrade_check` reports them as `imageUpdatesAvailable`; `app_upgrade`
   acts only on `upgradeAvailable`.
-- **No service start/stop, no pool/dataset/user/snapshot management.** These are
-  out of scope by design, to limit the damage a mistake can cause.
+- **No service start/stop, no pool/user/snapshot management, and datasets can
+  only be created.** These are out of scope by design, to limit the damage a
+  mistake can cause. Delete or change a dataset in the TrueNAS UI.
 - **A change that times out may still apply.** `app.create` and `app.update` are
   asynchronous (jobs); the method polls `core.get_jobs` until terminal within
   `timeoutMs` (`waitMs` for `app_create` and `app_update`). Giving up does not

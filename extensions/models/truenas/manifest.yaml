@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@thomas/truenas"
-version: 2026.11.28.1
+version: 2026.11.28.2
 description: >-
   Administration of a TrueNAS SCALE host (25.04 or 25.10) through its JSON-RPC 2.0
   WebSocket API (wss://, API-key auth). Reads apps and their port bindings,
@@ -10,10 +10,11 @@ description: >-
   an app port between published and exposed, set a custom app's docker
   networks, create or update an app from Docker Compose YAML with its secrets
   filled in from a vault, install an app from the catalog, check for and apply
-  catalog upgrades, start or stop an app, set NFS networks/hosts and SMB hostsallow/hostsdeny, and delete
+  catalog upgrades, start or stop an app, create a dataset and set its
+  owner, set NFS networks/hosts and SMB hostsallow/hostsdeny, and delete
   an NFS or SMB share (the data is left alone). Rejects any non-TLS endpoint,
   because TrueNAS revokes an API key sent in cleartext. Verifies each target
-  first. Does not manage pools, datasets, users, or service start/stop.
+  first. Does not manage pools, users, or service start/stop, and never deletes or changes a dataset.
 repository: https://github.com/thomas-elliott/swamp-extensions
 license: MIT
 paths:

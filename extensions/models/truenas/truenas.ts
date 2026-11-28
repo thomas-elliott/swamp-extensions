@@ -447,6 +447,19 @@ const AppStateResult = z.object({
   timestamp: z.string(),
 });
 
+/** Result of a dataset_create, one per dataset it was given. */
+const DatasetResult = z.object({
+  dataset: z.string().describe("Dataset name, e.g. Primary/apps/media"),
+  mountpoint: z.string(),
+  created: z.boolean().describe("The dataset was absent and this run made it"),
+  previousUid: z.number(),
+  previousGid: z.number(),
+  uid: z.number(),
+  gid: z.number(),
+  action: Action,
+  timestamp: z.string(),
+});
+
 /** Default per-network config TrueNAS stores for an attached docker network. */
 const DEFAULT_NETWORK_CONFIG = {
   aliases: [] as string[],
@@ -1423,6 +1436,24 @@ const AppSetStateArgs = z.object({
   ),
 });
 
+const DatasetCreateArgs = z.object({
+  datasets: z.array(
+    z.string().regex(/^[^/\s]+(\/[^/\s]+)+$/, "pool/dataset[/child...]"),
+  ).min(1).describe(
+    'Datasets to create, e.g. ["Primary/apps/media","Primary/apps/media/sonarr"]. ' +
+      "Each parent must exist or be listed before its children.",
+  ),
+  uid: z.coerce.number().int().min(0).optional().describe(
+    "Owner to set on each dataset's mountpoint (not recursive). Omit to leave the owner as created.",
+  ),
+  gid: z.coerce.number().int().min(0).optional().describe(
+    "Group to set on each dataset's mountpoint (not recursive). Omit to leave the group as created.",
+  ),
+  waitMs: z.coerce.number().int().positive().default(60000).describe(
+    "How long to wait for each ownership job",
+  ),
+});
+
 const AppSetNetworksArgs = z.object({
   app: z.string().describe("App name (from app_list)"),
   networks: z.array(z.string()).describe(
@@ -1721,7 +1752,7 @@ async function resolveSmbOrNull(
  */
 export const model = {
   type: "@thomas/truenas",
-  version: "2026.11.28.1",
+  version: "2026.11.28.2",
   globalArguments: GlobalArgs,
   upgrades: [
     {
@@ -1769,6 +1800,14 @@ export const model = {
       toVersion: "2026.11.28.1",
       description:
         "Adds app_install, app_upgrade_check, app_upgrade and app_set_state. Global arguments and stored data are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.11.28.2",
+      description:
+        "Adds dataset_create. Global arguments and stored data are unchanged.",
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
@@ -1929,6 +1968,12 @@ export const model = {
     "app-state-result": {
       description: "Result of an app_set_state",
       schema: AppStateResult,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "dataset-result": {
+      description: "Result of a dataset_create for one dataset",
+      schema: DatasetResult,
       lifetime: "infinite",
       garbageCollection: 10,
     },
@@ -3397,6 +3442,97 @@ export const model = {
           );
           logInfo(context, "App state changed", { app: a.app, state });
           return { dataHandles: [handle] };
+        } finally {
+          session.close();
+        }
+      },
+    },
+
+    dataset_create: {
+      description:
+        "Create ZFS filesystem datasets that are absent, in the order given, and " +
+        "optionally set the owner and group of each one's mountpoint (not " +
+        "recursive). A dataset that already exists is left as it is, apart from " +
+        "its owner when uid or gid is given. One `dataset-result` per dataset. " +
+        "Stops at the first failure; the datasets already done keep their " +
+        "results. Never deletes or changes a dataset's properties.",
+      arguments: DatasetCreateArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = context.globalArgs;
+        const a = DatasetCreateArgs.parse(rawArgs);
+        const session = await openSession(g);
+        const handles: DataHandle[] = [];
+        try {
+          for (const dataset of new Set(a.datasets)) {
+            const found = asArr(
+              await session.call("pool.dataset.query", [
+                [["id", "=", dataset]],
+                { select: ["id", "mountpoint"] },
+              ]),
+            );
+            const created = found.length === 0;
+            let row = asObj(found[0]);
+            if (created) {
+              logInfo(context, "Creating dataset", { dataset });
+              row = asObj(
+                await callChange(session, "pool.dataset.create", [
+                  { name: dataset, type: "FILESYSTEM" },
+                ]),
+              );
+            }
+            const mountpoint = asStr(row.mountpoint);
+            if (!mountpoint) {
+              throw new Error(`Dataset ${dataset} has no mountpoint to own`);
+            }
+
+            const before = asObj(
+              await session.call("filesystem.stat", [mountpoint]),
+            );
+            const previousUid = Number(before.uid);
+            const previousGid = Number(before.gid);
+            const uid = a.uid ?? previousUid;
+            const gid = a.gid ?? previousGid;
+            const ownerChanges = uid !== previousUid || gid !== previousGid;
+            if (ownerChanges) {
+              logInfo(context, "Setting dataset owner", {
+                mountpoint,
+                uid,
+                gid,
+              });
+              await callJob(
+                session,
+                "filesystem.chown",
+                [{ path: mountpoint, uid, gid }],
+                a.waitMs,
+              );
+            }
+
+            handles.push(
+              await context.writeResource(
+                "dataset-result",
+                dataName("dataset-result", dataset),
+                {
+                  dataset,
+                  mountpoint,
+                  created,
+                  previousUid,
+                  previousGid,
+                  uid,
+                  gid,
+                  action: created
+                    ? "created"
+                    : ownerChanges
+                    ? "updated"
+                    : "unchanged",
+                  timestamp: new Date().toISOString(),
+                },
+              ),
+            );
+          }
+          return { dataHandles: handles };
         } finally {
           session.close();
         }

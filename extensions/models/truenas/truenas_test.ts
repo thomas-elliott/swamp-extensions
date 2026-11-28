@@ -3407,3 +3407,149 @@ Deno.test("app_set_state: stopping sends app.stop and records the state read bac
     __setTruenasSession(null);
   }
 });
+
+// ─────────────────────────── dataset_create ───────────────────────────
+
+function datasetSession(
+  existing: Record<string, { uid: number; gid: number }>,
+  failCreate?: string,
+) {
+  return makeFakeSession((m, p) => {
+    if (m === "pool.dataset.query") {
+      const id = String((p[0] as unknown[][])[0][2]);
+      return id in existing ? [{ id, mountpoint: `/mnt/${id}` }] : [];
+    }
+    if (m === "pool.dataset.create") {
+      const name = String((p[0] as Record<string, unknown>).name);
+      if (name === failCreate) {
+        throw new Error("JSON-RPC error: parent does not exist");
+      }
+      existing[name] = { uid: 0, gid: 0 };
+      return { id: name, mountpoint: `/mnt/${name}` };
+    }
+    if (m === "filesystem.stat") {
+      const id = String(p[0]).replace(/^\/mnt\//, "");
+      return existing[id];
+    }
+    if (m === "filesystem.chown") {
+      const { path, uid, gid } = p[0] as Record<string, unknown>;
+      existing[String(path).replace(/^\/mnt\//, "")] = {
+        uid: Number(uid),
+        gid: Number(gid),
+      };
+      return 7;
+    }
+    if (m === "core.get_jobs") return [{ id: 7, state: "SUCCESS" }];
+    throw new Error(`unexpected ${m}`);
+  });
+}
+
+Deno.test("dataset_create: creates an absent dataset and sets its owner", async () => {
+  const fake = datasetSession({});
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("dataset_create").execute(
+      { datasets: ["Primary/apps/media"], uid: 3001, gid: 3001 },
+      context,
+    );
+    assertEquals(find(fake.calls, "pool.dataset.create")?.params, [
+      { name: "Primary/apps/media", type: "FILESYSTEM" },
+    ]);
+    assertEquals(find(fake.calls, "filesystem.chown")?.params, [
+      { path: "/mnt/Primary/apps/media", uid: 3001, gid: 3001 },
+    ]);
+    assertEquals(written[0].name, "dataset-result:Primary%2Fapps%2Fmedia");
+    assertEquals(written[0].data.action, "created");
+    assertEquals(written[0].data.previousUid, 0);
+    assertEquals(written[0].data.uid, 3001);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("dataset_create: an existing dataset with that owner is unchanged and nothing is sent", async () => {
+  const fake = datasetSession({ "Primary/apps": { uid: 3001, gid: 3001 } });
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("dataset_create").execute(
+      { datasets: ["Primary/apps"], uid: 3001, gid: 3001 },
+      context,
+    );
+    assertEquals(find(fake.calls, "pool.dataset.create"), undefined);
+    assertEquals(find(fake.calls, "filesystem.chown"), undefined);
+    assertEquals(written[0].data.action, "unchanged");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("dataset_create: without uid and gid the owner is left alone", async () => {
+  const fake = datasetSession({});
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("dataset_create").execute(
+      { datasets: ["Primary/scratch"] },
+      context,
+    );
+    assertEquals(find(fake.calls, "filesystem.chown"), undefined);
+    assertEquals(written[0].data.uid, 0);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("dataset_create: stops at the first failure, keeping the results already written", async () => {
+  const fake = datasetSession({}, "Primary/b");
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await rejects(
+      () =>
+        method("dataset_create").execute(
+          { datasets: ["Primary/a", "Primary/b", "Primary/c"] },
+          context,
+        ),
+      /parent does not exist/,
+    );
+    assertEquals(written.map((w) => w.data.dataset), ["Primary/a"]);
+    assert(
+      !fake.calls.some((c) =>
+        c.method === "pool.dataset.create" &&
+        (c.params[0] as Record<string, unknown>).name === "Primary/c"
+      ),
+      "Primary/c must not be tried",
+    );
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("dataset_create: refuses a bare pool name", async () => {
+  const { context } = makeContext();
+  await rejects(
+    () => method("dataset_create").execute({ datasets: ["Primary"] }, context),
+    /pool\/dataset/,
+  );
+});
+
+Deno.test("dataset_create: a dataset named twice is done once", async () => {
+  const fake = datasetSession({});
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("dataset_create").execute(
+      { datasets: ["Primary/a", "Primary/a"] },
+      context,
+    );
+    assertEquals(written.length, 1);
+    assertEquals(
+      fake.calls.filter((c) => c.method === "pool.dataset.create").length,
+      1,
+    );
+  } finally {
+    __setTruenasSession(null);
+  }
+});
