@@ -447,6 +447,21 @@ const AppStateResult = z.object({
   timestamp: z.string(),
 });
 
+/** Result of an app_set_values. */
+const AppValuesResult = z.object({
+  app: z.string(),
+  keys: z.array(z.string()).describe("Top-level settings that were given"),
+  previous: z.record(z.string(), z.unknown()).describe(
+    "Each given setting as it was before",
+  ),
+  values: z.record(z.string(), z.unknown()).describe(
+    "Each given setting as TrueNAS reports it afterwards",
+  ),
+  state: z.string(),
+  action: Action,
+  timestamp: z.string(),
+});
+
 /** Result of a dataset_create, one per dataset it was given. */
 const DatasetResult = z.object({
   dataset: z.string().describe("Dataset name, e.g. Primary/apps/media"),
@@ -1436,6 +1451,22 @@ const AppSetStateArgs = z.object({
   ),
 });
 
+const AppSetValuesArgs = z.object({
+  app: z.string().min(1).describe("Catalog app name (from app_list)"),
+  values: z.record(z.string(), z.unknown()).refine(
+    (v) => Object.keys(v).length > 0,
+    "give at least one setting",
+  ).describe(
+    "Top-level settings, named as in the app's catalog schema (run_as, storage, " +
+      "network and so on). Each one given replaces the app's current one whole, so " +
+      "give the whole setting, not part of it. Settings left out are kept. Not " +
+      "treated as secret, so put no secret here.",
+  ),
+  waitMs: z.coerce.number().int().positive().default(600000).describe(
+    "How long to wait for the update job, which redeploys the app",
+  ),
+});
+
 const DatasetCreateArgs = z.object({
   datasets: z.array(
     z.string().regex(/^[^/\s]+(\/[^/\s]+)+$/, "pool/dataset[/child...]"),
@@ -1752,7 +1783,7 @@ async function resolveSmbOrNull(
  */
 export const model = {
   type: "@thomas/truenas",
-  version: "2026.11.28.2",
+  version: "2026.11.28.3",
   globalArguments: GlobalArgs,
   upgrades: [
     {
@@ -1808,6 +1839,14 @@ export const model = {
       toVersion: "2026.11.28.2",
       description:
         "Adds dataset_create. Global arguments and stored data are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.11.28.3",
+      description:
+        "Adds app_set_values. Global arguments and stored data are unchanged.",
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
@@ -1968,6 +2007,12 @@ export const model = {
     "app-state-result": {
       description: "Result of an app_set_state",
       schema: AppStateResult,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "app-values-result": {
+      description: "Result of an app_set_values",
+      schema: AppValuesResult,
       lifetime: "infinite",
       garbageCollection: 10,
     },
@@ -3448,6 +3493,68 @@ export const model = {
       },
     },
 
+    app_set_values: {
+      description:
+        "Change a catalog app's settings: each top-level setting given replaces " +
+        "the current one whole, and the rest are kept. Then wait for the update " +
+        "job, which redeploys the app. Records each given setting before and " +
+        "after. Settings that already match are recorded as unchanged and nothing " +
+        "is sent. Refuses a missing app and an app installed from compose YAML " +
+        "(use app_update). Values are not treated as secret.",
+      arguments: AppSetValuesArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = context.globalArgs;
+        const a = AppSetValuesArgs.parse(rawArgs);
+        const keys = Object.keys(a.values).sort();
+        const session = await openSession(g);
+        try {
+          const app = await resolveApp(session, a.app);
+          refuseComposeApp(app, "app_set_values");
+          const before = asObj(app.config);
+          const previous = Object.fromEntries(keys.map((k) => [k, before[k]]));
+          const unchanged = keys.every((k) => sameJson(before[k], a.values[k]));
+
+          if (!unchanged) {
+            logInfo(context, "Updating app settings", { app: a.app, keys });
+            await callJob(
+              session,
+              "app.update",
+              [a.app, { values: a.values }],
+              a.waitMs,
+            );
+          }
+
+          const after = unchanged ? app : await resolveApp(session, a.app);
+          const afterConfig = asObj(after.config);
+          const handle = await context.writeResource(
+            "app-values-result",
+            dataName("app-values-result", a.app),
+            {
+              app: a.app,
+              keys,
+              previous,
+              values: Object.fromEntries(
+                keys.map((k) => [k, afterConfig[k]]),
+              ),
+              state: String(after.state ?? "UNKNOWN"),
+              action: unchanged ? "unchanged" : "updated",
+              timestamp: new Date().toISOString(),
+            },
+          );
+          logInfo(context, "App settings recorded", {
+            app: a.app,
+            action: unchanged ? "unchanged" : "updated",
+          });
+          return { dataHandles: [handle] };
+        } finally {
+          session.close();
+        }
+      },
+    },
+
     dataset_create: {
       description:
         "Create ZFS filesystem datasets that are absent, in the order given, and " +
@@ -3909,6 +4016,22 @@ export const model = {
 } satisfies ModelDefinition<typeof GlobalArgs>;
 
 /** Order-insensitive set equality for two string arrays (used by the no-op fast paths). */
+/** Whether two JSON values are equal, ignoring the order of object keys. */
+function sameJson(x: unknown, y: unknown): boolean {
+  const canonical = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(canonical)
+      : v && typeof v === "object"
+      ? Object.fromEntries(
+        Object.keys(v as Record<string, unknown>).sort().map((k) => [
+          k,
+          canonical((v as Record<string, unknown>)[k]),
+        ]),
+      )
+      : v;
+  return JSON.stringify(canonical(x)) === JSON.stringify(canonical(y));
+}
+
 function sameStrArr(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false;
   const sa = [...a].sort();

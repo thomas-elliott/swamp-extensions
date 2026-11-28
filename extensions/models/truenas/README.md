@@ -134,6 +134,7 @@ cert also improves the host's security.
 | `app_install`          | Install an app from the catalog (`catalogApp`, `train`) with `values` as its settings, named as in the app's catalog schema, and wait for the job (`waitMs`, default 10 minutes). Always installs the catalog's latest version. Refuses an existing name. Values are not treated as secret. |
 | `app_upgrade`          | Upgrade catalog apps to the catalog's latest version, one at a time: `apps` by name, or `all: true` for every catalog app with an upgrade. An app with nothing to upgrade is recorded as `unchanged`. Refuses a missing app and a compose app. A failed upgrade does not stop the others; the run then fails, naming the apps that failed and those upgraded. `snapshotHostPaths: true` has TrueNAS snapshot the app's host-path datasets first. |
 | `app_set_state`        | Start (`running`) or stop (`stopped`) any app and wait for the job; records the state before and after. Already in that state: `unchanged`, nothing sent. |
+| `app_set_values`       | Change a catalog app's settings and wait for the update job, which redeploys it. Each top-level setting in `values` replaces the current one whole; the rest are kept. Records each given setting before and after. Already matching: `unchanged`, nothing sent. Refuses a missing app and a compose app. Values are not treated as secret. |
 | `dataset_create`       | Create the absent datasets in `datasets`, in the order given (parents first), and with `uid`/`gid` set the owner of each mountpoint, not recursively. An existing dataset is left alone apart from its owner; one that already has that owner is `unchanged`. Stops at the first failure. Never deletes a dataset or changes its properties. |
 | `nfs_share_delete`     | Delete an NFS export rule (the dataset is untouched); records the removed config. A share already gone records `absent`.                                                                                                                                                                                                                                                                               |
 | `smb_share_delete`     | Delete an SMB share definition (the dataset is untouched); records the removed config. A share already gone records `absent`.                                                                                                                                                                                                                                                                          |
@@ -180,6 +181,10 @@ swamp model method run nas app_upgrade --input all=true --input snapshotHostPath
 # Stop an app, and start it again
 swamp model method run nas app_set_state --input app=sonarr --input state=stopped
 swamp model method run nas app_set_state --input app=sonarr --input state=running
+
+# Run a catalog app as another user and group
+swamp model method run nas app_set_values \
+  --input '{"app":"sonarr","values":{"run_as":{"user":3000,"group":3001}}}'
 
 # Create a dataset and a child for an app's config, owned by 3001
 swamp model method run nas dataset_create \

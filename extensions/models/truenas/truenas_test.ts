@@ -3553,3 +3553,93 @@ Deno.test("dataset_create: a dataset named twice is done once", async () => {
     __setTruenasSession(null);
   }
 });
+
+// ─────────────────────────── app_set_values ───────────────────────────
+
+Deno.test("app_set_values: sends the given settings and records them before and after", async () => {
+  const apps: Record<string, unknown>[] = [{
+    name: "sonarr",
+    state: "RUNNING",
+    config: { run_as: { user: 3001, group: 3001 }, TZ: "UTC" },
+  }];
+  const fake = catalogSession(apps, () => {
+    apps[0].config = { run_as: { user: 3000, group: 3001 }, TZ: "UTC" };
+    return { state: "SUCCESS", result: null };
+  });
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_set_values").execute(
+      { app: "sonarr", values: { run_as: { user: 3000, group: 3001 } } },
+      context,
+    );
+    assertEquals(find(fake.calls, "app.update")?.params, [
+      "sonarr",
+      { values: { run_as: { user: 3000, group: 3001 } } },
+    ]);
+    assertEquals(written[0].data.previous, {
+      run_as: { user: 3001, group: 3001 },
+    });
+    assertEquals(written[0].data.values, {
+      run_as: { user: 3000, group: 3001 },
+    });
+    assertEquals(written[0].data.action, "updated");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_set_values: settings that already match send nothing, whatever the key order", async () => {
+  const fake = catalogSession([{
+    name: "sonarr",
+    state: "RUNNING",
+    config: { run_as: { group: 3001, user: 3000 } },
+  }]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_set_values").execute(
+      { app: "sonarr", values: { run_as: { user: 3000, group: 3001 } } },
+      context,
+    );
+    assertEquals(find(fake.calls, "app.update"), undefined);
+    assertEquals(written[0].data.action, "unchanged");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_set_values: refuses a compose app and a missing app, sending nothing", async () => {
+  const fake = catalogSession([{ name: "stash", custom_app: true, config: {} }]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context } = makeContext();
+    await rejects(
+      () =>
+        method("app_set_values").execute(
+          { app: "stash", values: { TZ: "UTC" } },
+          context,
+        ),
+      /custom_app/,
+    );
+    await rejects(
+      () =>
+        method("app_set_values").execute(
+          { app: "nope", values: { TZ: "UTC" } },
+          context,
+        ),
+      /nope/,
+    );
+    assertEquals(find(fake.calls, "app.update"), undefined);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_set_values: refuses an empty set of values", async () => {
+  const { context } = makeContext();
+  await rejects(
+    () => method("app_set_values").execute({ app: "sonarr", values: {} }, context),
+    /at least one setting/,
+  );
+});
