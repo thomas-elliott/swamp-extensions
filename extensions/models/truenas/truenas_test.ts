@@ -3093,3 +3093,317 @@ Deno.test("scheduled_tasks: every kind lands as one scheduled-task, plus a pool-
     __setTruenasSession(null);
   }
 });
+
+// ─────────────────────────── catalog apps ───────────────────────────
+
+/**
+ * A fake NAS with these apps. Each job method returns job 9; `jobResult` gives the
+ * job's outcome by method, defaulting to success with the app's entry.
+ */
+function catalogSession(
+  apps: Record<string, unknown>[],
+  jobResult: (
+    method: string,
+    params: unknown[],
+  ) => Record<string, unknown> = () => ({ state: "SUCCESS", result: {} }),
+) {
+  let lastJob = { method: "", params: [] as unknown[] };
+  const fake = makeFakeSession((m, params) => {
+    if (m === "app.query") {
+      const filter = params[0] as unknown[][];
+      if (filter.length === 0) return apps;
+      return apps.filter((x) => x.name === filter[0][2]);
+    }
+    if (m === "core.get_jobs") {
+      return [{ id: 9, ...jobResult(lastJob.method, lastJob.params) }];
+    }
+    if (m === "app.upgrade_summary") {
+      return {
+        upgrade_version: "1.4.0",
+        upgrade_human_version: "2.0_1.4.0",
+        changelog: "notes",
+      };
+    }
+    if (m.startsWith("app.")) {
+      lastJob = { method: m, params };
+      return 9;
+    }
+    return undefined;
+  });
+  return fake;
+}
+
+Deno.test("app_install: sends the catalog app, train and values, and records the version", async () => {
+  const fake = catalogSession([], () => ({
+    state: "SUCCESS",
+    result: {
+      version: "1.3.42",
+      human_version: "5.0_1.3.42",
+      state: "DEPLOYING",
+    },
+  }));
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_install").execute(
+      {
+        name: "sonarr",
+        catalogApp: "sonarr",
+        train: "community",
+        values: { run_as: { user: 3001, group: 3001 } },
+      },
+      context,
+    );
+    assertEquals(find(fake.calls, "app.create")?.params, [{
+      app_name: "sonarr",
+      catalog_app: "sonarr",
+      train: "community",
+      values: { run_as: { user: 3001, group: 3001 } },
+    }]);
+    assertEquals(written[0].name, "app-install-result:sonarr");
+    assertEquals(written[0].data.humanVersion, "5.0_1.3.42");
+    assertEquals(written[0].data.action, "created");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_install: refuses an app name that already exists, sending nothing", async () => {
+  const fake = catalogSession([{ name: "sonarr" }]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context } = makeContext();
+    await rejects(
+      () =>
+        method("app_install").execute(
+          { name: "sonarr", catalogApp: "sonarr", train: "community" },
+          context,
+        ),
+      /already exists/,
+    );
+    assertEquals(find(fake.calls, "app.create"), undefined);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade_check: asks for a summary only for a catalog app with an upgrade", async () => {
+  const fake = catalogSession([
+    {
+      name: "plex",
+      custom_app: false,
+      upgrade_available: true,
+      human_version: "1_1.3.28",
+    },
+    {
+      name: "kopia",
+      custom_app: false,
+      upgrade_available: false,
+      image_updates_available: true,
+    },
+    { name: "stash", custom_app: true, upgrade_available: true },
+  ]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_upgrade_check").execute({}, context);
+    const summaries = fake.calls.filter((c) =>
+      c.method === "app.upgrade_summary"
+    );
+    assertEquals(summaries.map((c) => c.params[0]), ["plex"]);
+    assertEquals(written.map((w) => w.name), [
+      "app-upgrade-check:plex",
+      "app-upgrade-check:kopia",
+      "app-upgrade-check:stash",
+    ]);
+    assertEquals(written[0].data.upgradeHumanVersion, "2.0_1.4.0");
+    assertEquals(written[0].data.changelog, "notes");
+    assertEquals(written[1].data.imageUpdatesAvailable, true);
+    assertEquals(written[1].data.upgradeVersion, undefined);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade: needs either apps or all, not both and not neither", async () => {
+  const fake = catalogSession([]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context } = makeContext();
+    await rejects(
+      () => method("app_upgrade").execute({}, context),
+      /either apps or all/,
+    );
+    await rejects(
+      () =>
+        method("app_upgrade").execute({ apps: ["plex"], all: true }, context),
+      /either apps or all/,
+    );
+    assertEquals(fake.calls.length, 0);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade: all upgrades only catalog apps with an upgrade, passing snapshot_hostpaths", async () => {
+  const fake = catalogSession([
+    {
+      name: "plex",
+      custom_app: false,
+      upgrade_available: true,
+      human_version: "1_1.3.28",
+    },
+    { name: "kopia", custom_app: false, upgrade_available: false },
+    { name: "stash", custom_app: true, upgrade_available: true },
+  ], () => ({
+    state: "SUCCESS",
+    result: { version: "1.4.0", human_version: "2_1.4.0", state: "RUNNING" },
+  }));
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_upgrade").execute(
+      { all: true, snapshotHostPaths: true },
+      context,
+    );
+    const upgrades = fake.calls.filter((c) => c.method === "app.upgrade");
+    assertEquals(upgrades.map((c) => c.params), [[
+      "plex",
+      { app_version: "latest", snapshot_hostpaths: true },
+    ]]);
+    assertEquals(written.length, 1);
+    assertEquals(written[0].data.previousHumanVersion, "1_1.3.28");
+    assertEquals(written[0].data.humanVersion, "2_1.4.0");
+    assertEquals(written[0].data.action, "updated");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade: a named app with no upgrade is recorded as unchanged and not sent", async () => {
+  const fake = catalogSession([
+    {
+      name: "kopia",
+      custom_app: false,
+      upgrade_available: false,
+      version: "1.4.10",
+      state: "RUNNING",
+    },
+  ]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_upgrade").execute({ apps: ["kopia"] }, context);
+    assertEquals(find(fake.calls, "app.upgrade"), undefined);
+    assertEquals(written[0].data.action, "unchanged");
+    assertEquals(written[0].data.version, "1.4.10");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade: refuses a missing app and a compose app, sending nothing", async () => {
+  const fake = catalogSession([
+    { name: "plex", custom_app: false, upgrade_available: true },
+    { name: "stash", custom_app: true },
+  ]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context } = makeContext();
+    await rejects(
+      () => method("app_upgrade").execute({ apps: ["plex", "nope"] }, context),
+      /not found: nope/,
+    );
+    await rejects(
+      () => method("app_upgrade").execute({ apps: ["plex", "stash"] }, context),
+      /compose YAML: stash/,
+    );
+    assertEquals(find(fake.calls, "app.upgrade"), undefined);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade: a failed upgrade does not stop the others, and the run then fails naming both", async () => {
+  const fake = catalogSession(
+    [
+      { name: "a", custom_app: false, upgrade_available: true },
+      { name: "b", custom_app: false, upgrade_available: true },
+      { name: "c", custom_app: false, upgrade_available: true },
+    ],
+    (_m, params) =>
+      params[0] === "b"
+        ? { state: "FAILED", error: "migration failed" }
+        : { state: "SUCCESS", result: { state: "RUNNING" } },
+  );
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await rejects(
+      () => method("app_upgrade").execute({ apps: ["a", "b", "c"] }, context),
+      /Upgrade failed for: b \(.*migration failed\)\. Upgraded: a, c\./,
+    );
+    assertEquals(written.map((w) => w.name), [
+      "app-upgrade-result:a",
+      "app-upgrade-result:c",
+    ]);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_upgrade: a name given twice is upgraded once", async () => {
+  const fake = catalogSession([
+    { name: "plex", custom_app: false, upgrade_available: true },
+  ], () => ({ state: "SUCCESS", result: { state: "RUNNING" } }));
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_upgrade").execute({ apps: ["plex", "plex"] }, context);
+    assertEquals(
+      fake.calls.filter((c) => c.method === "app.upgrade").length,
+      1,
+    );
+    assertEquals(written.length, 1);
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_set_state: an app already in that state is unchanged and nothing is sent", async () => {
+  const fake = catalogSession([{ name: "plex", state: "RUNNING" }]);
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_set_state").execute(
+      { app: "plex", state: "running" },
+      context,
+    );
+    assertEquals(find(fake.calls, "app.start"), undefined);
+    assertEquals(written[0].data.action, "unchanged");
+  } finally {
+    __setTruenasSession(null);
+  }
+});
+
+Deno.test("app_set_state: stopping sends app.stop and records the state read back", async () => {
+  const apps = [{ name: "plex", state: "RUNNING" }];
+  const fake = catalogSession(apps, () => {
+    apps[0].state = "STOPPED";
+    return { state: "SUCCESS", result: null };
+  });
+  __setTruenasSession(fake.factory);
+  try {
+    const { context, written } = makeContext();
+    await method("app_set_state").execute(
+      { app: "plex", state: "stopped" },
+      context,
+    );
+    assertEquals(find(fake.calls, "app.stop")?.params, ["plex"]);
+    assertEquals(written[0].data.previousState, "RUNNING");
+    assertEquals(written[0].data.state, "STOPPED");
+    assertEquals(written[0].data.action, "updated");
+  } finally {
+    __setTruenasSession(null);
+  }
+});

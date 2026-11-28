@@ -17,7 +17,8 @@ import type {
  *
  * Scope: read what a TrueNAS host exposes, then restrict it. The mutating methods
  * are deliberately few and limited to app port binds, app docker networks, creating
- * or updating an app from compose YAML, and NFS/SMB share access and deletion; each method's
+ * or updating an app from compose YAML, installing and upgrading catalog apps,
+ * starting and stopping apps, and NFS/SMB share access and deletion; each method's
  * description says what it changes.
  * It does not change pools, datasets, users, snapshots, replication, or service
  * start/stop. `filesystem_list` reads a directory, and `replication_list` and
@@ -388,6 +389,60 @@ const AppComposeResult = z.object({
   state: z.string().describe(
     "App state when the create or update job finished, e.g. DEPLOYING",
   ),
+  action: Action,
+  timestamp: z.string(),
+});
+
+/** Result of an app_install. */
+const AppInstallResult = z.object({
+  app: z.string(),
+  catalogApp: z.string(),
+  train: z.string(),
+  version: z.string().describe("Catalog version installed, e.g. 1.3.42"),
+  humanVersion: z.string().describe(
+    "App version and catalog version together, e.g. 5.0.0.3041_1.3.42",
+  ),
+  state: z.string().describe("App state when the install job finished"),
+  action: Action,
+  timestamp: z.string(),
+});
+
+/** One app's upgrade state, recorded by app_upgrade_check. */
+const AppUpgradeCheck = z.object({
+  app: z.string(),
+  customApp: z.boolean(),
+  version: z.string().optional(),
+  humanVersion: z.string().optional(),
+  upgradeAvailable: z.boolean().describe(
+    "The catalog has a newer version of this app",
+  ),
+  imageUpdatesAvailable: z.boolean().describe(
+    "TrueNAS found a newer image for a tag the app already uses",
+  ),
+  upgradeVersion: z.string().optional(),
+  upgradeHumanVersion: z.string().optional(),
+  changelog: z.string().nullable().optional(),
+  action: Action,
+  timestamp: z.string(),
+});
+
+/** Result of an app_upgrade, one per app it was given. */
+const AppUpgradeResult = z.object({
+  app: z.string(),
+  previousVersion: z.string().optional(),
+  previousHumanVersion: z.string().optional(),
+  version: z.string().optional(),
+  humanVersion: z.string().optional(),
+  state: z.string(),
+  action: Action,
+  timestamp: z.string(),
+});
+
+/** Result of an app_set_state. */
+const AppStateResult = z.object({
+  app: z.string(),
+  previousState: z.string(),
+  state: z.string(),
   action: Action,
   timestamp: z.string(),
 });
@@ -1300,10 +1355,13 @@ const AppStorageArgs = z.object({
   ),
 });
 
-const AppComposeArgs = z.object({
-  name: z.string().regex(/^[a-z]([-a-z0-9]*[a-z0-9])?$/).max(40).describe(
+const AppName = z.string().regex(/^[a-z]([-a-z0-9]*[a-z0-9])?$/).max(40)
+  .describe(
     "App name: lowercase letters, digits and hyphens, at most 40 characters",
-  ),
+  );
+
+const AppComposeArgs = z.object({
+  name: AppName,
   compose: z.string().min(1).describe(
     "The app's Docker Compose YAML. Write each secret as a ${NAME} placeholder " +
       "and supply it in `secrets`, so the file can be committed.",
@@ -1318,6 +1376,50 @@ const AppComposeArgs = z.object({
   waitMs: z.coerce.number().int().positive().default(600000).describe(
     "How long to wait for the create or update job. It pulls the images " +
       "first, so it takes far longer than timeoutMs allows.",
+  ),
+});
+
+const AppInstallArgs = z.object({
+  name: AppName,
+  catalogApp: z.string().min(1).describe(
+    "Catalog app to install, e.g. sonarr",
+  ),
+  train: z.string().min(1).describe(
+    "Catalog train the app is in, e.g. stable or community",
+  ),
+  values: z.record(z.string(), z.unknown()).default({}).describe(
+    "The app's settings, named as in its catalog schema (run_as, storage, " +
+      "network and so on). Settings left out take the catalog defaults. Not " +
+      "treated as secret, so put no secret here.",
+  ),
+  waitMs: z.coerce.number().int().positive().default(600000).describe(
+    "How long to wait for the install job, which pulls the images first",
+  ),
+});
+
+const AppUpgradeArgs = z.object({
+  apps: z.array(z.string().min(1)).min(1).optional().describe(
+    "Names of the catalog apps to upgrade. Give this or all, not both.",
+  ),
+  all: z.boolean().default(false).describe(
+    "Upgrade every catalog app that has an upgrade available",
+  ),
+  snapshotHostPaths: z.boolean().default(false).describe(
+    "Have TrueNAS snapshot each app's host-path datasets before upgrading it, " +
+      "so a database migration that goes wrong can be rolled back",
+  ),
+  waitMs: z.coerce.number().int().positive().default(600000).describe(
+    "How long to wait for each app's upgrade job, which pulls the new images",
+  ),
+});
+
+const AppSetStateArgs = z.object({
+  app: z.string().min(1).describe("App name (from app_list)"),
+  state: z.enum(["running", "stopped"]).describe(
+    "running starts the app; stopped stops it",
+  ),
+  waitMs: z.coerce.number().int().positive().default(300000).describe(
+    "How long to wait for the start or stop job",
   ),
 });
 
@@ -1619,7 +1721,7 @@ async function resolveSmbOrNull(
  */
 export const model = {
   type: "@thomas/truenas",
-  version: "2026.11.05.3",
+  version: "2026.11.28.1",
   globalArguments: GlobalArgs,
   upgrades: [
     {
@@ -1659,6 +1761,14 @@ export const model = {
       toVersion: "2026.11.05.3",
       description:
         "Adds scheduled_tasks. Global arguments and stored data are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.11.28.1",
+      description:
+        "Adds app_install, app_upgrade_check, app_upgrade and app_set_state. Global arguments and stored data are unchanged.",
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
@@ -1794,6 +1904,31 @@ export const model = {
     "app-networks-result": {
       description: "Result of an app_set_networks change",
       schema: AppNetworksResult,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "app-install-result": {
+      description: "Result of an app_install",
+      schema: AppInstallResult,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    // An observation, so it expires like `app`: an upgrade makes it stale.
+    "app-upgrade-check": {
+      description: "One app's upgrade state, from app_upgrade_check",
+      schema: AppUpgradeCheck,
+      lifetime: "1h",
+      garbageCollection: 10,
+    },
+    "app-upgrade-result": {
+      description: "Result of an app_upgrade for one app",
+      schema: AppUpgradeResult,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "app-state-result": {
+      description: "Result of an app_set_state",
+      schema: AppStateResult,
       lifetime: "infinite",
       garbageCollection: 10,
     },
@@ -2899,6 +3034,368 @@ export const model = {
             app: a.app,
             networks: after,
           });
+          return { dataHandles: [handle] };
+        } finally {
+          session.close();
+        }
+      },
+    },
+
+    app_install: {
+      description:
+        "Install an app from the TrueNAS catalog (not from compose YAML), with " +
+        "`values` as its settings, then wait for the install job, which pulls its " +
+        "images. TrueNAS then tracks its updates: see app_upgrade_check and " +
+        "app_upgrade. The catalog's latest version is always installed. Refuses an " +
+        "app name that already exists before anything is sent. Does not create " +
+        "datasets: make any host path the values bind first.",
+      arguments: AppInstallArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = context.globalArgs;
+        const a = AppInstallArgs.parse(rawArgs);
+        const session = await openSession(g);
+        try {
+          const existing = asArr(
+            await session.call("app.query", [[["name", "=", a.name]]]),
+          );
+          if (existing.length > 0) {
+            throw new Error(
+              `app ${
+                JSON.stringify(a.name)
+              } already exists. Nothing was installed.`,
+            );
+          }
+
+          logInfo(context, "Installing catalog app", {
+            app: a.name,
+            catalogApp: a.catalogApp,
+            train: a.train,
+          });
+          const installed = asObj(
+            await callJob(
+              session,
+              "app.create",
+              [{
+                app_name: a.name,
+                catalog_app: a.catalogApp,
+                train: a.train,
+                values: a.values,
+              }],
+              a.waitMs,
+            ),
+          );
+
+          const handle = await context.writeResource(
+            "app-install-result",
+            dataName("app-install-result", a.name),
+            {
+              app: a.name,
+              catalogApp: a.catalogApp,
+              train: a.train,
+              version: String(installed.version ?? ""),
+              humanVersion: String(installed.human_version ?? ""),
+              state: String(installed.state ?? "UNKNOWN"),
+              action: "created",
+              timestamp: new Date().toISOString(),
+            },
+          );
+          logInfo(context, "Catalog app installed", {
+            app: a.name,
+            version: installed.human_version,
+            state: installed.state,
+          });
+          return { dataHandles: [handle] };
+        } finally {
+          session.close();
+        }
+      },
+    },
+
+    app_upgrade_check: {
+      description:
+        "Record, for every installed app, whether the catalog has a newer version " +
+        "and whether TrueNAS found newer images (factory: one `app-upgrade-check` " +
+        "per app). For a catalog app with an upgrade, also records the version on " +
+        "offer and its changelog. Read-only.",
+      arguments: Empty,
+      execute: async (
+        _rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = context.globalArgs;
+        const session = await openSession(g);
+        try {
+          logInfo(context, "Checking apps for upgrades");
+          const apps = asArr(await session.call("app.query", [[]])).map(asObj);
+          const ts = new Date().toISOString();
+          // Every summary is fetched before anything is written, so a failed call
+          // leaves no partial set of records behind.
+          const checks: Record<string, unknown>[] = [];
+          for (const app of apps) {
+            const name = String(app.name ?? "");
+            if (!name) continue;
+            const customApp = asBool(app.custom_app);
+            const upgradeAvailable = asBool(app.upgrade_available);
+            let summary: Record<string, unknown> = {};
+            if (upgradeAvailable && !customApp) {
+              summary = asObj(
+                await session.call("app.upgrade_summary", [name, {
+                  app_version: "latest",
+                }]),
+              );
+            }
+            checks.push({
+              app: name,
+              customApp,
+              version: asStr(app.version),
+              humanVersion: asStr(app.human_version),
+              upgradeAvailable,
+              imageUpdatesAvailable: asBool(app.image_updates_available),
+              upgradeVersion: asStr(summary.upgrade_version),
+              upgradeHumanVersion: asStr(summary.upgrade_human_version),
+              changelog: summary.changelog === undefined
+                ? undefined
+                : asStr(summary.changelog) ?? null,
+              action: "observed",
+              timestamp: ts,
+            });
+          }
+          const handles: DataHandle[] = [];
+          for (const check of checks) {
+            handles.push(
+              await context.writeResource(
+                "app-upgrade-check",
+                dataName("app-upgrade-check", String(check.app)),
+                check,
+              ),
+            );
+          }
+          logInfo(context, "Recorded upgrade state", {
+            apps: handles.length,
+            withUpgrade: apps.filter((x) => asBool(x.upgrade_available))
+              .map((x) => String(x.name)),
+          });
+          return { dataHandles: handles };
+        } finally {
+          session.close();
+        }
+      },
+    },
+
+    app_upgrade: {
+      description:
+        "Upgrade catalog apps to the catalog's latest version, one at a time, " +
+        "waiting for each upgrade job (one `app-upgrade-result` per app). Give " +
+        "`apps` by name, or `all: true` for every catalog app with an upgrade " +
+        "available. An app with no upgrade available is recorded as unchanged. " +
+        "Refuses a missing app and an app installed from compose YAML (use " +
+        "app_update) before anything is sent. A failed upgrade does not stop the " +
+        "others: once every app has been tried, the method fails, naming the " +
+        "apps that failed and those upgraded. A database migration in an " +
+        "upgrade may not be reversible: set snapshotHostPaths to keep a way back.",
+      arguments: AppUpgradeArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = context.globalArgs;
+        const a = AppUpgradeArgs.parse(rawArgs);
+        if ((a.apps === undefined) === !a.all) {
+          throw new Error(
+            "Give either apps or all: true, not both. Nothing was upgraded.",
+          );
+        }
+        const session = await openSession(g);
+        try {
+          logInfo(context, "Upgrading catalog apps", {
+            apps: a.apps ?? "all with an upgrade",
+          });
+          const apps = asArr(await session.call("app.query", [[]])).map(asObj);
+          const byName = new Map(apps.map((x) => [String(x.name), x]));
+          let targets: Record<string, unknown>[];
+          if (a.apps === undefined) {
+            targets = apps.filter((x) =>
+              !asBool(x.custom_app) && asBool(x.upgrade_available)
+            );
+          } else {
+            const names = [...new Set(a.apps)];
+            const missing = names.filter((n) => !byName.has(n));
+            if (missing.length > 0) {
+              throw new Error(
+                `app(s) not found: ${
+                  missing.join(", ")
+                }. Nothing was upgraded.`,
+              );
+            }
+            targets = names.map((n) =>
+              byName.get(n) as Record<string, unknown>
+            );
+            const compose = targets.filter((x) => asBool(x.custom_app))
+              .map((x) => String(x.name));
+            if (compose.length > 0) {
+              throw new Error(
+                `app(s) installed from compose YAML: ${compose.join(", ")}. ` +
+                  "Change their compose with app_update. Nothing was upgraded.",
+              );
+            }
+          }
+
+          const handles: DataHandle[] = [];
+          const upgraded: string[] = [];
+          const failed: string[] = [];
+          for (const app of targets) {
+            const name = String(app.name);
+            const before = {
+              previousVersion: asStr(app.version),
+              previousHumanVersion: asStr(app.human_version),
+            };
+            if (!asBool(app.upgrade_available)) {
+              handles.push(
+                await context.writeResource(
+                  "app-upgrade-result",
+                  dataName("app-upgrade-result", name),
+                  {
+                    app: name,
+                    ...before,
+                    version: before.previousVersion,
+                    humanVersion: before.previousHumanVersion,
+                    state: String(app.state ?? "UNKNOWN"),
+                    action: "unchanged",
+                    timestamp: new Date().toISOString(),
+                  },
+                ),
+              );
+              continue;
+            }
+
+            logInfo(context, "Upgrading app", {
+              app: name,
+              from: before.previousHumanVersion,
+            });
+            let after: Record<string, unknown>;
+            try {
+              after = asObj(
+                await callJob(
+                  session,
+                  "app.upgrade",
+                  [name, {
+                    app_version: "latest",
+                    snapshot_hostpaths: a.snapshotHostPaths,
+                  }],
+                  a.waitMs,
+                ),
+              );
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              failed.push(`${name} (${message})`);
+              continue;
+            }
+            handles.push(
+              await context.writeResource(
+                "app-upgrade-result",
+                dataName("app-upgrade-result", name),
+                {
+                  app: name,
+                  ...before,
+                  version: asStr(after.version),
+                  humanVersion: asStr(after.human_version),
+                  state: String(after.state ?? "UNKNOWN"),
+                  action: "updated",
+                  timestamp: new Date().toISOString(),
+                },
+              ),
+            );
+            upgraded.push(name);
+            logInfo(context, "App upgraded", {
+              app: name,
+              to: after.human_version,
+            });
+          }
+          if (failed.length > 0) {
+            throw new Error(
+              `Upgrade failed for: ${failed.join("; ")}. Upgraded: ${
+                upgraded.join(", ") || "none"
+              }.`,
+            );
+          }
+          logInfo(context, "Catalog apps upgraded", {
+            upgraded,
+            unchanged: targets.length - upgraded.length,
+          });
+          return { dataHandles: handles };
+        } finally {
+          session.close();
+        }
+      },
+    },
+
+    app_set_state: {
+      description:
+        "Start or stop an app, catalog or compose, and wait for the job. An app " +
+        "already in that state is recorded as unchanged and nothing is sent. " +
+        "Records the state before and after. Stopping an app stops what it serves " +
+        "(stopping tailscale, for one, cuts access over the tailnet).",
+      arguments: AppSetStateArgs,
+      execute: async (
+        rawArgs,
+        context,
+      ): Promise<{ dataHandles: DataHandle[] }> => {
+        const g = context.globalArgs;
+        const a = AppSetStateArgs.parse(rawArgs);
+        const wanted = a.state === "running" ? "RUNNING" : "STOPPED";
+        const session = await openSession(g);
+        try {
+          const previousState = String(
+            (await resolveApp(session, a.app)).state ?? "UNKNOWN",
+          );
+          if (previousState === wanted) {
+            const handle = await context.writeResource(
+              "app-state-result",
+              dataName("app-state-result", a.app),
+              {
+                app: a.app,
+                previousState,
+                state: previousState,
+                action: "unchanged",
+                timestamp: new Date().toISOString(),
+              },
+            );
+            logInfo(context, "App already in that state", {
+              app: a.app,
+              state: previousState,
+            });
+            return { dataHandles: [handle] };
+          }
+
+          logInfo(context, "Changing app state", {
+            app: a.app,
+            from: previousState,
+            to: wanted,
+          });
+          await callJob(
+            session,
+            a.state === "running" ? "app.start" : "app.stop",
+            [a.app],
+            a.waitMs,
+          );
+          const state = String(
+            (await resolveApp(session, a.app)).state ?? "UNKNOWN",
+          );
+          const handle = await context.writeResource(
+            "app-state-result",
+            dataName("app-state-result", a.app),
+            {
+              app: a.app,
+              previousState,
+              state,
+              action: "updated",
+              timestamp: new Date().toISOString(),
+            },
+          );
+          logInfo(context, "App state changed", { app: a.app, state });
           return { dataHandles: [handle] };
         } finally {
           session.close();
