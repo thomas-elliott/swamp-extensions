@@ -1,0 +1,36 @@
+manifestVersion: 1
+name: "@thomas/silo"
+version: 2026.12.07.1
+description: >-
+  Administration of a Silo (the maintained MinIO fork) or MinIO deployment
+  through its S3 API and admin API, both signed with AWS Signature V4. Reads
+  server state, buckets and their settings, canned policies and users, and
+  inventories a bucket's objects. Creates and deletes buckets; sets versioning,
+  object lock, lifecycle rules, quotas, tags and replication rules; manages
+  replication targets, canned policies, built-in users (create, rotate secret,
+  enable or disable) and policy attachments. Six probes prove conditional
+  writes, object lock, signed bodyless deletes and replication with scratch
+  objects under .swamp-probe/, and purge them. Delete methods verify their
+  target first and record one already gone as absent.
+license: MIT
+repository: https://github.com/thomas-elliott/swamp-extensions
+paths:
+  base: manifest
+models:
+  - silo.ts
+workflows: []
+vaults: []
+drivers: []
+datastores: []
+reports: []
+skills: []
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+labels:
+  - silo
+  - minio
+  - s3
+  - object-storage
+  - admin
+dependencies: []
