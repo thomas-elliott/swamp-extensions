@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@thomas/kopia"
-version: 2026.12.08.1
+version: 2026.12.09.1
 description: >-
   Snapshot sources of a Kopia server, through the API its web UI uses. Lists
   sources with their last snapshot; adds sources and sets their ignore rules

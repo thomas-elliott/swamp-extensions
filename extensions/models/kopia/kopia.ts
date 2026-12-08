@@ -54,6 +54,12 @@ const GlobalArgs = z.object({
       "adding a source or changing a policy only after writing to its " +
       "repository, which takes minutes over SFTP just after a restart.",
   ),
+  changeWaitMs: z.coerce.number().int().positive().default(30000).describe(
+    "How long source_ensure waits for Kopia to answer a change before leaving " +
+      "it to finish on its own. Kopia carries on with a change after the " +
+      "caller stops waiting, and while it is busy it answers nothing, " +
+      "sometimes for many minutes.",
+  ),
 });
 
 // Resolved global-argument shape. Kept internal: `z.infer` is a "slow type", so
@@ -66,6 +72,8 @@ const Action = z.enum([
   "unchanged",
   "started",
   "observed",
+  "pending",
+  "skipped",
 ]);
 
 /** `<spec>:<key>`, with the characters swamp rejects in a data name escaped. */
@@ -186,6 +194,13 @@ export interface HttpResponse {
  */
 export type HttpFn = (g: Json, req: HttpRequest) => Promise<HttpResponse>;
 
+/**
+ * Thrown by the transport when Kopia does not answer within the request's
+ * timeout. The request may still have reached Kopia, which then carries on
+ * with it.
+ */
+export class KopiaTimeoutError extends Error {}
+
 let _httpOverride: HttpFn | null = null;
 
 /** Test-only seam: substitute the transport. Pass `null` to restore the real one. */
@@ -228,10 +243,14 @@ async function realHttp(
     if (cookies.length) h["set-cookie"] = cookies.join("\n");
     return { status: res.status, headers: h, body };
   } catch (e) {
-    const cause = ctrl.signal.aborted
-      ? `timed out after ${timeoutMs} ms`
-      : (e as Error).message;
-    throw new Error(`Kopia ${req.method} ${req.path} failed: ${cause}`);
+    if (ctrl.signal.aborted) {
+      throw new KopiaTimeoutError(
+        `Kopia ${req.method} ${req.path} failed: timed out after ${timeoutMs} ms`,
+      );
+    }
+    throw new Error(
+      `Kopia ${req.method} ${req.path} failed: ${(e as Error).message}`,
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -315,45 +334,69 @@ function errorFrom(what: string, res: HttpResponse): KopiaError {
   );
 }
 
+/** What {@link api} returns when Kopia has not answered a change in time. */
+const PENDING = Symbol("pending");
+
 /**
- * A UI API call. Returns the parsed JSON, or `undefined` when `allow404` and
- * Kopia answers 404 NOT_FOUND. Any other 404, such as a gateway route that
- * does not pass the call on, is an error.
+ * A UI API call. Returns the parsed JSON, or `undefined` when `allowNotFound`
+ * and Kopia answers with its NOT_FOUND code. Kopia's server sends that code
+ * with HTTP 400 (a missing policy, for one), so the code decides, not the
+ * status. A 404 without it, such as a gateway route that does not pass the
+ * call on, is an error. With `pendingAfter`, a call Kopia has not answered
+ * within that many milliseconds returns {@link PENDING} instead of failing.
  */
 async function api(
   g: GlobalArgsT,
   method: string,
   path: string,
-  opts: { query?: Record<string, string>; body?: unknown; allow404?: boolean } =
-    {},
+  opts: {
+    query?: Record<string, string>;
+    body?: unknown;
+    allowNotFound?: boolean;
+    pendingAfter?: number;
+  } = {},
 ): Promise<unknown> {
-  const send = async () => {
+  // Only the change's own request may end as PENDING. A timeout while opening
+  // a session means nothing was sent, so it stays an error.
+  const send = async (): Promise<HttpResponse | typeof PENDING> => {
     const s = await session(g);
     const headers: Record<string, string> = {
       cookie: s.cookie,
       "x-kopia-csrf-token": s.csrf,
     };
     if (opts.body !== undefined) headers["content-type"] = "application/json";
-    return await transport(g, {
-      method,
-      path: `/api/v1/${path}`,
-      query: opts.query ?? {},
-      headers,
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-      timeoutMs: method === "GET" ? g.timeoutMs : g.writeTimeoutMs,
-    });
+    try {
+      return await transport(g, {
+        method,
+        path: `/api/v1/${path}`,
+        query: opts.query ?? {},
+        headers,
+        body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+        timeoutMs: opts.pendingAfter ??
+          (method === "GET" ? g.timeoutMs : g.writeTimeoutMs),
+      });
+    } catch (e) {
+      if (opts.pendingAfter !== undefined && e instanceof KopiaTimeoutError) {
+        return PENDING;
+      }
+      throw e;
+    }
   };
   let res = await send();
   // A restarted server signs CSRF tokens with a new key, so a cached session
   // stops working. Start a new one once.
-  if (res.status === 401 && /CSRF/i.test(res.body)) {
+  if (res !== PENDING && res.status === 401 && /CSRF/i.test(res.body)) {
     sessions.delete(sessionKey(g));
     res = await send();
   }
+  if (res === PENDING) return PENDING;
   const what = `${method} /api/v1/${path}`;
   if (res.status < 200 || res.status >= 300) {
     const err = errorFrom(what, res);
-    if (res.status === 404 && opts.allow404 && err.code === "NOT_FOUND") {
+    if (
+      (res.status === 400 || res.status === 404) && opts.allowNotFound &&
+      err.code === "NOT_FOUND"
+    ) {
       return undefined;
     }
     throw err;
@@ -437,11 +480,16 @@ async function startSnapshot(
   g: GlobalArgsT,
   srcs: Sources,
   path: string,
-): Promise<boolean> {
-  const r = asObj(
-    await api(g, "POST", "sources/upload", { query: sourceQuery(srcs, path) }),
+  pendingAfter?: number,
+): Promise<boolean | typeof PENDING> {
+  const r = await api(g, "POST", "sources/upload", {
+    query: sourceQuery(srcs, path),
+    pendingAfter,
+  });
+  if (r === PENDING) return PENDING;
+  return Object.values(asObj(asObj(r).sources)).some((v) =>
+    asObj(v).success === true
   );
-  return Object.values(asObj(r.sources)).some((v) => asObj(v).success === true);
 }
 
 function shapeSource(
@@ -590,8 +638,26 @@ const TaskArgs = z.object({
 /** The `@thomas/kopia` model definition. */
 export const model = {
   type: "@thomas/kopia",
-  version: "2026.12.08.1",
+  version: "2026.12.09.1",
   globalArguments: GlobalArgs,
+  upgrades: [
+    {
+      toVersion: "2026.12.08.2",
+      description:
+        "A policy Kopia reports missing with HTTP 400 is treated as empty, and a null policy stops source_ensure. Global arguments are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.12.09.1",
+      description:
+        "source_ensure stops waiting on a change after changeWaitMs (new, default 30000) and records it as pending; later sources are skipped while Kopia is busy. Existing global arguments are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+  ],
   checks: {
     "reachable": {
       description:
@@ -702,11 +768,15 @@ export const model = {
         "Add each source that is missing, or set its ignore rules and " +
         "scheduling. Idempotent: an unchanged source is left alone. Reads " +
         "each policy and writes it back changed, so other settings stay. " +
-        "Kopia refuses a new path that does not exist on the server.",
+        "Kopia refuses a new path that does not exist on the server. A " +
+        "change Kopia has not answered within changeWaitMs is recorded as " +
+        "pending, as Kopia usually finishes it on its own, and the sources after it " +
+        "are skipped while Kopia is busy: run again to send them.",
       arguments: EnsureArgs,
       execute: async (rawArgs, context) => {
         const a = EnsureArgs.parse(rawArgs);
         const g = context.globalArgs;
+        const wait = g.changeWaitMs;
         const specs = a.sources.map((s) => ({
           ...s,
           path: normalisePath(s.path),
@@ -718,50 +788,111 @@ export const model = {
         }
         const srcs = await listSources(g);
         const handles: DataHandle[] = [];
+        const pendingNote = (what: string) =>
+          `${what}; Kopia had not answered after ${wait} ms. It carries on ` +
+          "with a change it received, so confirm with source_list";
+        // Set once Kopia leaves a change unanswered. While it works on that
+        // change it answers nothing else, so no further call is sent.
+        let busyWith: string | undefined;
         for (const s of specs) {
-          const q = sourceQuery(srcs, s.path);
           let action: z.infer<typeof Action>;
           let detail: string;
           let started = false;
-          // Adding a source sets its whole policy, and a policy can exist
-          // before its source does, so both paths start from the stored one.
-          const before = asObj(
-            await api(g, "GET", "policy", { query: q, allow404: true }),
-          );
-          if (!srcs.byPath.has(s.path)) {
-            const policy = applyPolicyChanges(before, s);
-            const r = asObj(
-              await api(g, "POST", "sources", {
-                body: { path: s.path, createSnapshot: a.snapshotNow, policy },
-              }),
-            );
-            started = r.snapshotted === true;
-            action = "created";
-            detail = ["source added", ...describeChange(before, policy)].join(
-              "; ",
-            );
+          if (busyWith) {
+            action = "skipped";
+            detail = `not sent: Kopia was still busy with ${busyWith}; ` +
+              "run again once source_list answers";
           } else {
-            const after = applyPolicyChanges(before, s);
-            const changes = describeChange(before, after);
-            if (changes.length) {
-              await api(g, "PUT", "policy", { query: q, body: after });
-              action = "updated";
-              detail = changes.join("; ");
-            } else {
-              action = "unchanged";
-              detail = "no change";
+            const q = sourceQuery(srcs, s.path);
+            // Adding a source sets its whole policy, and a policy can exist
+            // before its source does, so both paths start from the stored one.
+            const stored = await api(g, "GET", "policy", {
+              query: q,
+              allowNotFound: true,
+            });
+            // Kopia answers 200 with `null` when reading a policy fails for
+            // any reason but "not found". Building on that as if it were empty
+            // would replace the source's retention and schedule, so stop.
+            if (stored === null) {
+              throw new Error(
+                `Kopia returned no policy for ${s.path} without saying it is ` +
+                  "missing; not changing it",
+              );
             }
-            if (a.snapshotNow) {
-              started = await startSnapshot(g, srcs, s.path);
+            const before = asObj(stored);
+            if (!srcs.byPath.has(s.path)) {
+              const policy = applyPolicyChanges(before, s);
+              const r = await api(g, "POST", "sources", {
+                body: { path: s.path, createSnapshot: a.snapshotNow, policy },
+                pendingAfter: wait,
+              });
+              const changes = describeChange(before, policy);
+              if (r === PENDING) {
+                action = "pending";
+                busyWith = `adding ${s.path}`;
+                detail = pendingNote(
+                  [
+                    "source sent",
+                    ...changes,
+                    ...(a.snapshotNow ? ["snapshot requested with it"] : []),
+                  ].join("; "),
+                );
+              } else {
+                started = asObj(r).snapshotted === true;
+                action = "created";
+                detail = ["source added", ...changes].join("; ");
+              }
+            } else {
+              const after = applyPolicyChanges(before, s);
+              const changes = describeChange(before, after);
+              if (changes.length) {
+                const r = await api(g, "PUT", "policy", {
+                  query: q,
+                  body: after,
+                  pendingAfter: wait,
+                });
+                if (r === PENDING) {
+                  action = "pending";
+                  busyWith = `the policy of ${s.path}`;
+                  detail = pendingNote(`policy sent: ${changes.join("; ")}`);
+                } else {
+                  action = "updated";
+                  detail = changes.join("; ");
+                }
+              } else {
+                action = "unchanged";
+                detail = "no change";
+              }
+              if (a.snapshotNow && !busyWith) {
+                const r = await startSnapshot(g, srcs, s.path, wait);
+                if (r === PENDING) {
+                  busyWith = `a snapshot of ${s.path}`;
+                  detail += "; " + pendingNote("snapshot requested");
+                } else {
+                  started = r;
+                }
+              } else if (a.snapshotNow) {
+                detail += "; snapshot not requested while Kopia is busy";
+              }
+            }
+            if (a.snapshotNow && !started && !busyWith) {
+              detail += "; Kopia did not start a snapshot";
+              context.logger?.warn?.("{path}: Kopia did not start a snapshot", {
+                path: s.path,
+              });
             }
           }
-          if (a.snapshotNow && !started) {
-            detail += "; Kopia did not start a snapshot";
-            context.logger?.warn?.("{path}: Kopia did not start a snapshot", {
+          if (action === "pending" || action === "skipped" || busyWith) {
+            context.logger?.warn?.("{path}: {detail}", {
               path: s.path,
+              detail,
+            });
+          } else {
+            context.logger?.info?.("{path}: {detail}", {
+              path: s.path,
+              detail,
             });
           }
-          context.logger?.info?.("{path}: {detail}", { path: s.path, detail });
           handles.push(
             await context.writeResource(
               "source-result",

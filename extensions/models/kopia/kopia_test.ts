@@ -13,6 +13,7 @@ import {
   type HttpRequest,
   type HttpResponse,
   type Json,
+  KopiaTimeoutError,
   model,
   normalisePath,
 } from "./kopia.ts";
@@ -50,6 +51,7 @@ const GLOBALS = {
   password: "pw",
   timeoutMs: 60000,
   writeTimeoutMs: 600000,
+  changeWaitMs: 30000,
 };
 
 const INDEX =
@@ -213,9 +215,9 @@ Deno.test("source_ensure updates an existing source by read-modify-write, with f
     assertEquals(c.headers["x-kopia-csrf-token"], "tok1");
   }
   assertEquals(written[0].data.action, "updated");
-  // Kopia answers a write only after writing to its repository.
+  // Reads wait timeoutMs; source_ensure waits changeWaitMs for a change.
   for (const c of calls) {
-    const want = c.method === "GET" ? 60000 : 600000;
+    const want = c.method === "GET" ? 60000 : 30000;
     assertEquals(c.timeoutMs, want, `${c.method} ${c.path} timeout`);
   }
 });
@@ -226,7 +228,7 @@ Deno.test("source_ensure leaves an unchanged source alone and creates a missing 
       return res(200, sourcesBody(["/data/a"]));
     }
     if (req.path === "/api/v1/policy" && req.method === "GET") {
-      return res(404, { code: "NOT_FOUND", error: "policy not found" });
+      return res(400, { code: "NOT_FOUND", error: "policy not found" });
     }
     if (req.path === "/api/v1/sources" && req.method === "POST") {
       return res(200, { snapshotted: false });
@@ -470,13 +472,91 @@ Deno.test("a 2xx that is not JSON names the call", async () => {
   );
 });
 
+Deno.test("a missing policy is empty whether Kopia answers 400 or 404, but another 400 is an error", async () => {
+  // Kopia's server answers a missing policy with HTTP 400 and code NOT_FOUND;
+  // treating only 404 as missing made every new path fail.
+  for (const status of [400, 404]) {
+    const { fn, calls } = fakeServer((req) => {
+      if (req.path === "/api/v1/sources" && req.method === "GET") {
+        return res(200, sourcesBody([]));
+      }
+      if (req.path === "/api/v1/policy" && req.method === "GET") {
+        return res(status, { code: "NOT_FOUND", error: "policy not found" });
+      }
+      if (req.path === "/api/v1/sources" && req.method === "POST") {
+        return res(200, { snapshotted: false });
+      }
+    });
+    await run("source_ensure", { sources: [{ path: "/data/new" }] }, fn);
+    assert(calls.some((c) => c.method === "POST"), `source added on ${status}`);
+  }
+  const { fn, calls } = fakeServer((req) => {
+    if (req.path === "/api/v1/sources" && req.method === "GET") {
+      return res(200, sourcesBody([]));
+    }
+    if (req.path === "/api/v1/policy" && req.method === "GET") {
+      return res(400, { code: "MALFORMED_REQUEST", error: "bad target" });
+    }
+  });
+  await rejects(
+    () => run("source_ensure", { sources: [{ path: "/data/new" }] }, fn),
+    /HTTP 400\): MALFORMED_REQUEST/,
+  );
+  assert(!calls.some((c) => c.method === "POST"), "no POST after an error");
+});
+
+Deno.test("source_ensure stops on a null policy rather than overwrite it", async () => {
+  // Kopia answers 200 null when it fails to read a policy for a reason other
+  // than not-found; an existing source must keep its policy.
+  for (const existing of [true, false]) {
+    const { fn, calls } = fakeServer((req) => {
+      if (req.path === "/api/v1/sources" && req.method === "GET") {
+        return res(200, sourcesBody(existing ? ["/data/a"] : []));
+      }
+      if (req.path === "/api/v1/policy" && req.method === "GET") {
+        return res(200, null);
+      }
+      return res(200, {});
+    });
+    await rejects(
+      () =>
+        run(
+          "source_ensure",
+          { sources: [{ path: "/data/a", ignore: ["x"] }] },
+          fn,
+        ),
+      /no policy for \/data\/a/,
+    );
+    assert(
+      !calls.some((c) => c.method === "PUT" || c.method === "POST"),
+      `nothing written (existing=${existing})`,
+    );
+  }
+});
+
+Deno.test("NOT_FOUND from a call that does not expect it is an error", async () => {
+  // Only the policy read treats NOT_FOUND as empty; a missing task must fail,
+  // whichever status Kopia sends it with.
+  for (const status of [400, 404]) {
+    const { fn } = fakeServer((req) => {
+      if (req.path.startsWith("/api/v1/tasks/")) {
+        return res(status, { code: "NOT_FOUND", error: "task not found" });
+      }
+    });
+    await rejects(
+      () => run("task_get", { id: "t1" }, fn),
+      new RegExp(`HTTP ${status}\\): NOT_FOUND`),
+    );
+  }
+});
+
 Deno.test("Kopia's error code and message pass through", async () => {
   const { fn } = fakeServer((req) => {
     if (req.path === "/api/v1/sources" && req.method === "GET") {
       return res(200, sourcesBody([]));
     }
     if (req.path === "/api/v1/policy") {
-      return res(404, { code: "NOT_FOUND", error: "policy not found" });
+      return res(400, { code: "NOT_FOUND", error: "policy not found" });
     }
     if (req.path === "/api/v1/sources" && req.method === "POST") {
       return res(400, {
@@ -712,4 +792,173 @@ Deno.test("the reachable check passes only when Kopia has a repository", async (
   } finally {
     __setKopiaHttp(null);
   }
+});
+
+/** Answers like fakeServer, but `stall` requests time out as Kopia's would. */
+function stallingServer(
+  routes: (req: HttpRequest) => HttpResponse | undefined,
+  stall: (req: HttpRequest) => boolean,
+) {
+  const inner = fakeServer(routes);
+  const fn: HttpFn = (g, req) => {
+    if (stall(req)) {
+      inner.calls.push(req);
+      return Promise.reject(
+        new KopiaTimeoutError(`Kopia ${req.method} ${req.path} timed out`),
+      );
+    }
+    return inner.fn(g, req);
+  };
+  return { fn, calls: inner.calls };
+}
+
+const missingPolicy = (req: HttpRequest) => {
+  if (req.path === "/api/v1/sources" && req.method === "GET") {
+    return res(200, sourcesBody(["/data/a"]));
+  }
+  if (req.path === "/api/v1/policy" && req.method === "GET") {
+    return res(400, { code: "NOT_FOUND", error: "policy not found" });
+  }
+  if (req.path === "/api/v1/sources" && req.method === "POST") {
+    return res(200, { snapshotted: true });
+  }
+  if (req.path === "/api/v1/sources/upload") {
+    return res(200, { sources: { x: { success: true } } });
+  }
+};
+
+Deno.test("an unanswered add is pending, and nothing more is sent while Kopia is busy", async () => {
+  const { fn, calls } = stallingServer(
+    missingPolicy,
+    (r) => r.method === "POST" && r.path === "/api/v1/sources",
+  );
+  const written = await run(
+    "source_ensure",
+    {
+      sources: [{ path: "/data/b" }, { path: "/data/c" }, { path: "/data/a" }],
+      snapshotNow: true,
+    },
+    fn,
+  );
+  assertEquals(
+    written.map((w: { data: { action: string } }) => w.data.action),
+    ["pending", "skipped", "skipped"],
+  );
+  assertEquals(written[0].data.snapshotStarted, false);
+  assert(
+    /snapshot requested with it/.test(written[0].data.detail) &&
+      /source_list/.test(written[0].data.detail),
+    written[0].data.detail,
+  );
+  assert(
+    /busy with adding \/data\/b/.test(written[1].data.detail),
+    written[1].data.detail,
+  );
+  const post = calls.filter((c) => c.method === "POST");
+  assertEquals(post.length, 1, "one change sent");
+  assertEquals(
+    post[0].timeoutMs,
+    30000,
+    "waits changeWaitMs, not writeTimeoutMs",
+  );
+  assert(
+    !calls.some((c) =>
+      c.query.path === "/data/c" || c.query.path === "/data/a"
+    ),
+    "no call about a skipped source",
+  );
+  assert(
+    !logged.some((l) => /did not start/.test(l)),
+    `no 'did not start' for a pending add: ${logged}`,
+  );
+});
+
+Deno.test("an unanswered snapshot start leaves the source as it was and skips the rest", async () => {
+  const { fn, calls } = stallingServer(
+    missingPolicy,
+    (r) => r.path === "/api/v1/sources/upload",
+  );
+  const written = await run(
+    "source_ensure",
+    { sources: [{ path: "/data/a" }, { path: "/data/b" }], snapshotNow: true },
+    fn,
+  );
+  assertEquals(
+    written.map((w: { data: { action: string } }) => w.data.action),
+    ["unchanged", "skipped"],
+  );
+  assert(
+    /snapshot requested; Kopia had not answered/.test(
+      written[0].data.detail,
+    ),
+    written[0].data.detail,
+  );
+  assert(
+    !calls.some((c) => c.method === "POST" && c.path === "/api/v1/sources"),
+  );
+});
+
+Deno.test("an unanswered policy change is pending and asks for no snapshot", async () => {
+  const { fn, calls } = stallingServer(
+    (req) => {
+      if (req.path === "/api/v1/sources" && req.method === "GET") {
+        return res(200, sourcesBody(["/data/a"]));
+      }
+      if (req.path === "/api/v1/policy" && req.method === "GET") {
+        return res(200, {});
+      }
+    },
+    (r) => r.method === "PUT",
+  );
+  const written = await run(
+    "source_ensure",
+    { sources: [{ path: "/data/a", manual: true }], snapshotNow: true },
+    fn,
+  );
+  assertEquals(written[0].data.action, "pending");
+  assert(/not requested while Kopia is busy/.test(written[0].data.detail));
+  assert(!calls.some((c) => c.path === "/api/v1/sources/upload"));
+});
+
+Deno.test("a read Kopia does not answer is still an error, as is a failed change", async () => {
+  await rejects(
+    () =>
+      run(
+        "source_ensure",
+        { sources: [{ path: "/data/b" }] },
+        stallingServer(missingPolicy, (r) => r.path === "/api/v1/policy").fn,
+      ),
+    /timed out/,
+  );
+  const broken: HttpFn = (g, req) =>
+    req.method === "POST"
+      ? Promise.reject(new Error("Kopia POST /api/v1/sources failed: reset"))
+      : fakeServer(missingPolicy).fn(g, req);
+  await rejects(
+    () => run("source_ensure", { sources: [{ path: "/data/b" }] }, broken),
+    /reset/,
+  );
+});
+
+Deno.test("a CSRF retry whose new session times out is an error, not pending", async () => {
+  let opened = 0;
+  const fn: HttpFn = (_g, req) => {
+    if (req.method === "GET" && req.path === "/") {
+      opened++;
+      if (opened > 1) {
+        return Promise.reject(new KopiaTimeoutError("Kopia GET / timed out"));
+      }
+      return Promise.resolve(
+        res(200, INDEX, { "set-cookie": "Kopia-Session-Cookie=s1; Path=/" }),
+      );
+    }
+    if (req.method === "POST") {
+      return Promise.resolve(res(401, "invalid CSRF token"));
+    }
+    return Promise.resolve(missingPolicy(req) ?? res(500, "unexpected call"));
+  };
+  await rejects(
+    () => run("source_ensure", { sources: [{ path: "/data/b" }] }, fn),
+    /GET \/ timed out/,
+  );
 });
