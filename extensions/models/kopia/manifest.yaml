@@ -1,0 +1,32 @@
+manifestVersion: 1
+name: "@thomas/kopia"
+version: 2026.12.08.1
+description: >-
+  Snapshot sources of a Kopia server, through the API its web UI uses. Lists
+  sources with their last snapshot; adds sources and sets their ignore rules
+  and scheduling (idempotent); starts a snapshot; lists a source's snapshots;
+  restores a snapshot, or one directory in it, to a new path without
+  overwriting; reads tasks. Deletes nothing: an unscheduled source keeps its
+  snapshots. Authenticates as the UI user, or with a bearer token for a gateway
+  that holds that credential.
+license: MIT
+repository: https://github.com/thomas-elliott/swamp-extensions
+paths:
+  base: manifest
+models:
+  - kopia.ts
+workflows: []
+vaults: []
+drivers: []
+datastores: []
+reports: []
+skills: []
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+labels:
+  - kopia
+  - backup
+  - snapshots
+  - restore
+dependencies: []
